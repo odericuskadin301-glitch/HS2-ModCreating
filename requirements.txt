@@ -1,0 +1,4 @@
+PySide6>=6.6,<7
+PyInstaller>=6.0
+UnityPy>=1.25,<2
+Pillow>=9

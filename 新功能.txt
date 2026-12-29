@@ -1,0 +1,31 @@
+无损重写
+	import sys
+import UnityPy
+from PIL import Image
+from UnityPy.enums import TextureFormat
+
+src_bundle, src_png, dst_bundle = sys.argv[1:4]
+
+env = UnityPy.load(src_bundle)
+tex_obj = next(o for o in env.objects if o.type.name == "Texture2D")
+tex = tex_obj.read()
+
+img = Image.open(src_png).convert("RGBA")
+tex.set_image(
+    img,
+    target_format=TextureFormat.RGBA32,
+    mipmap_count=13
+)
+tex.save()
+
+with open(dst_bundle, "wb") as f:
+    f.write(env.file.save(packer="original"))
+运行：
+
+powershell
+
+
+python repack_rgba32.py `
+  "D:\HS2Mod\ModWork\finishMod\Kei\衣服mod模板\abdata\chara\[dxl]blue_kei_sock.unity3d" `
+  "D:\HS2Mod\ModWork\finishMod\Kei\衣服mod模板\yf1_2D_View.png" `
+  "D:\HS2Mod\ModWork\finishMod\Kei\衣服mod模板\abdata\chara\[dxl]blue_kei_sock_fixed.unity3d"

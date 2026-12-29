@@ -1,0 +1,5 @@
+240,,,,,,,,,,,,,,
+0,,,,,,,,,,,,,,
+Assets/in-house/assetbundle/list/characustom/00/fo_inner_b_00.bytes,,,,,,,,,,,,,,
+ID,Kind,Possess,Name,EN_US,MainManifest,MainAB,MainData,StateType,MainTex,ColorMaskTex,MainTex02,ColorMask02Tex,ThumbAB,ThumbTex
+04021372,1,1,[qx]clothes,0,abdata,chara/[qx]clothes.unity3d,[qx]clothes,0,0,0,0,0,chara,qx

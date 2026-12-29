@@ -1,0 +1,366 @@
+HS2 Mod 模板工具 —— 功能详细说明
+================================
+
+技术栈：Python + PySide6（界面）+ UnityPy/Pillow（贴图重打包）+ PyInstaller（打包）
+运行入口：main.py；打包入口：build.spec；打包结果：dist\HS2ModTool\HS2ModTool.exe
+当前使用场景：一次操作一个 HS2 mod 模板、一个 Blender 蒙皮预处理任务、一个权重处理任务、一个贴图替换任务或一个衣物 mod 生成任务。
+
+零、初始界面（整合入口）
+----------------------
+程序启动后首先显示「HS2 Mod 工具集」初始界面：以五张等宽功能卡片提供入口（2 列网格，第 3 行第 1 张为衣物 Mod 生成），
+顶部导航按钮与「文件 / 工具」菜单也可在六个视图间切换：
+  1. 初始界面（HomePage）：五个功能入口卡片。
+  2. HS2 Mod 模板填写（ModTemplatePage）：原模板填写表单。
+  3. Blender 蒙皮预处理（SkinTransferPage）：普通模型清姿态 + 直接传人体权重。
+  4. 权重处理（WeightPage）：普通模型 + 高跟鞋专用分支，输出三个脚部角度。
+  5. 贴图替换（TextureRepackPage）：替换 .unity3d（AssetBundle）内 Texture2D 贴图并无损重写。
+  6. 衣物 Mod 生成（ClothesModPage，见第十节）：无额外骨骼单材质衣物 mod 一键生成。
+五个功能页均嵌入同一主窗口（QStackedWidget），不再弹出独立对话框；衣物 Mod 页与权重页放在 QScrollArea 中；
+skin_ui.SkinTransferDialog、weight_ui.WeightDialog、texture_ui.TextureRepackDialog
+仅保留为兼容包装。共享样式、彩色日志与字体大小设置见 style.py。
+
+零之一、字体大小设置（工具菜单）
+------------------------------
+菜单「工具 → 字体大小设置...」打开 FontSettingsDialog，可分别调整七个部分的字号（px）：
+基础文字（表单、按钮、菜单、导航）、首页大标题、功能页标题、首页卡片图标、
+首页卡片标题、说明与提示文字、日志与文件预览；提供「恢复默认」按钮。
+实现：style.py 定义 FONT_PARTS / DEFAULT_FONT_SIZES，build_style_sheet() 在基础
+STYLE_SHEET 上按各部分字号生成动态 QSS；各页面用 objectName
+（heroTitle/pageTitle/cardIcon/cardTitle/hintText/logView/previewLabel）标记对应文字，
+取代原先分散的内联 font-size。确定后 apply_font_sizes() 立即更新 QApplication 样式表
+并用 QSettings 持久化，重启后自动加载；字号经 normalize_font_sizes() 过滤与范围限制。
+
+
+一、原有功能：HS2 Mod 模板填写
+----------------------------
+
+1. 支持模板
+- 头发 mod 模板
+- 饰品 mod 模板
+- 衣服 mod 模板
+- 带动骨衣服 mod 模板
+- 高跟鞋 mod 模板
+
+2. 通用操作
+根据 modAddress 定位模板文件夹：
+- 打开 manifest.xml（兼容旧拼写 manifast.xml），把 <guid>、<name>、<author> 内容替换为 modName。
+- 打开模板 CSV，把 ID 改为按日期时间种子生成的随机数；Name、MainData、ThumbTex 改为 modName；MainAB 改为 chara/{modName}.unity3d。
+- 把模板内的 .unity3d 文件重命名为 {modName}.unity3d。
+- 衣服/带动骨衣服模板额外把 CSV 中服装分类数字改为所选 modType：
+  240 上衣 / 241 下衣 / 242 内衣 / 243 内裤 / 244 手套 / 245 裤袜 / 246 袜子 / 247 鞋子。
+- 高跟鞋模板额外更新 manifest 中 <AI_HeelsData> 对应鞋款的 <heel id>，以及 <foot01>、<foot02>、<toes01> 下的 roll vec。
+- 支持 CSV 表头自动识别、无表头时手工列索引、修改前备份、同一批任务 ID 去重和重复处理校验。
+- 菜单「工具 → 创建示例模板」「工具 → CSV 列设置」等用于辅助测试。
+
+
+二、新增功能：Blender 蒙皮预处理
+-----------------------------
+
+入口：初始界面「Blender 蒙皮预处理」卡片 / 顶部导航 / 菜单「工具 → Blender 蒙皮预处理」
+
+用途：处理“本身要绑定到 HS2 人体骨架、但没有需要保留的额外饰品骨骼”的模型（例如透明雨靴工程的 shoe）。一次性完成：
+1. 清空 Armature 全部骨骼的 Pose 变换。
+2. 直接把人体皮肤 o_body_cf_0 的表面权重重心插值传给目标模型。
+3. 替换目标原有旧命名的无效顶点组。
+4. 在保证顶点、矩阵、UV、材质、修改器不变的前提下，校验并写回工程。
+
+界面字段：
+- Blender 程序：默认自动寻找 BLENDER_EXE 环境变量、常见便携版路径或 PATH 中的 blender，也可浏览选择 blender.exe。
+  建议使用与本机 .blend 匹配的 Blender 版本；当前本机已验证路径为 D:\HS2Mod\blender-4.5.3-windows-x64\blender.exe。
+- 待处理工程：.blend 文件。处理前应关闭 Blender GUI 中打开的同一个工程，避免旧内存版本保存后覆盖结果。
+- 输出工程：留空表示全部校验通过后原子覆盖原工程；也可指定另存为新的 .blend。已有且不同于源文件的输出路径不会被静默覆盖。
+- Armature 对象：默认 Armature，必须为 ARMATURE 类型。
+- 人体源网格：默认 o_body_cf_0，必须为 MESH 类型且含有效人体权重。
+- 目标网格：默认 shoe，可填一个或多个名称，用半角逗号、中文逗号、分号或换行分隔；会去重。目标必须是无额外骨骼的 MESH，且不能与人体源同名。
+- 最大骨骼影响：1～4，默认 4。Unity/HS2 常见 4 权重上限；插值后只保留最大的 N 个权重并重新归一化。
+- 处理超时：默认 600 秒。
+- 覆盖前创建备份：默认勾选。覆盖原工程时生成 原文件名_bak_YYYYMMDD_HHMMSS.blend；另存到其他文件时不备份源文件。
+
+处理流程（blender_skin_worker.py 在 Blender 内运行）：
+1. 校验当前打开文件与任务 source_blend 一致，校验对象存在、目标合法。
+2. 保存处理前快照：相关对象的 matrix_world、matrix_local、matrix_parent_inverse、网格世界顶点哈希、源身体权重哈希、修改器配置。
+3. 对 Armature 的所有 PoseBone 执行等价于「姿态 → 清空变换 → 全部」：
+   matrix_basis=单位矩阵；location=0；rotation_quaternion=(1,0,0,0)；rotation_euler=0；rotation_axis_angle 角度=0；scale=(1,1,1)。
+   只改 Pose 通道，不改 Rest 骨骼、Armature 对象自身的旋转/缩放，也不改网格的父级关系。
+4. 清态后通过 evaluated depsgraph 取得 o_body_cf_0 的求值表面，转三角面，并用 eval.matrix_world 把所有顶点变到世界坐标，建立 BVHTree。
+5. 从 o_body_cf_0 的原始顶点读取顶点组权重；只接受 Armature 中真实存在的骨骼名，并逐顶点归一化。
+6. 对目标每个顶点：读取原始目标顶点，只在匹配时用 target.matrix_world 转到世界坐标；在世界空间用 BVH 找最近的人体表面三角形及最近点。
+7. 用最近点计算三角形的三个重心坐标 λ1、λ2、λ3，对该三角形三个身体顶点的骨骼权重做加权插值。
+8. 取权重绝对值最大的前 N 个（默认4）真实骨骼，重新归一化；过小权重忽略。
+9. 删除目标全部旧顶点组，新建实际用到的真实骨骼组，再逐顶点逐骨写入插值权重。目标旧有的无关旧组名/MMD 旧组名会被清除。
+10. 再次计算姿态状态、矩阵、世界顶点哈希、源身体权重哈希和修改器配置，与处理前逐项比较。
+11. 以下完整性检查全部通过才保存到暂存 .blend：
+    poses_cleared：全部骨骼 matrix_basis 精确为单位矩阵，各 Pose 通道偏差为0。
+    matrices_unchanged：Armature、人体源、目标的世界/局部/父逆矩阵逐元素未变。
+    all_mesh_world_vertices_unchanged：Armature、源、目标所有网格的世界顶点坐标哈希未变。
+    body_weights_unchanged：o_body_cf_0 权重哈希未变。
+    modifiers_unchanged：网格修改器配置未变。
+    all_target_weights_normalized：所有目标顶点权重和与1误差小于1e-5。
+    all_influences_within_limit：每目标顶点影响数在1～N。
+    all_weight_groups_are_armature_bones：目标正权重组全部是 Armature 真实骨骼。
+12. Worker 只保存到目标同目录下的临时暂存文件，不直接覆盖源工程。
+13. 普通 Python 控制器（blender_skin.py）检查 Blender 退出码、报告 ok、integrity_ok、checks 全为真、暂存工程存在且大小等于报告 saved_size。
+14. 若为覆盖原工程，控制器还会比较处理前后源文件 SHA-256，若期间被其他程序修改则中止替换。最后用 os.replace 原子替换；失败时清理暂存文件，原工程不被改动。
+
+
+三、新增功能：权重处理（普通模型 / 高跟鞋专用分支）
+----------------------------------------------
+
+入口：初始界面「权重处理」卡片 / 顶部导航 / 菜单「工具 → 权重处理」
+
+用途：在一个任务里同时处理普通模型与高跟鞋模型，二者严格分流、列表不能重叠。
+- 普通权重模型（normal_models）：不烘焙脚骨姿态，清空 Armature Pose 后直接把
+  o_body_cf_0 的世界空间表面权重传过去，与第二节「Blender 蒙皮预处理」同一算法。
+- 高跟鞋模型（heel_model，单值，可留空）：走高跟鞋专用 Worker，利用
+  「Pose → Rest → 反向脚骨旋转 → 烘鞋」把鞋转换成适合 HS2 运行期用 AI_HeelsData
+  旋转脚骨补偿的形态，并输出 foot01 / foot02 / toes01 三个 X 轴角度。
+heel_model 留空则只跑普通流程；两个列表存在重叠或高跟鞋模型不是 MESH 时直接拒绝。
+
+界面字段：
+- Blender 程序、待处理工程、输出工程、Armature 对象、人体源网格（默认 o_body_cf_0）、
+  最大骨骼影响（1～4）、处理超时（默认600秒）、覆盖前创建备份：与第二节含义相同。
+  Armature 留空时自动在 Armature / Armature.001 中解析：先验证显式名，
+  再按顺序看高跟鞋的 parent、Armature Modifier 指向、哪个骨架含六根标准脚骨；
+  二者都有且仍无法消歧时报错让用户显式指定，绝不猜测。
+- 普通权重模型：多值，逗号/中文逗号/分号/换行分隔；可留空。
+- 高跟鞋模型：单值，如 shoe；留空则跳过高跟鞋流程。
+- 左右角度容差：默认 0.05°，用于校验左右脚骨 X 转角一致。
+- 脚骨自动匹配：六行（foot01_L/R、foot02_L/R、toes01_L/R）只读展示自动结果，
+  点击「解析脚骨与角度（只读检测）」可只做检测、不修改工程，并可逐行切换手工覆盖。
+- 高跟鞋输出角度：foot01 / foot02 / toes01 三个只读结果框；
+  「把三个角度填入模板参数」会切换到高跟鞋模板页并自动填入对应输入格。
+
+六根脚骨灵活匹配（heel_bones.py，分级打分）：
+  0级 用户手工指定（heel_bones 覆盖）；1级 严格同名；
+  2级 规范化同名（全角半角、大小写、空格、- _ . 分隔符、左右后缀 _L/.L/-L/L/Left/左
+     及右侧等价形式统一，并合并 foot_01 → foot01）；
+  3级 角色词（foot/ankle/toe/足首/足先/つま先）+ 序号（01/1/02/2/03/3）+ 左右 +
+      骨架层级（Foot02 在 Foot01 子树、Toes01 在 Foot01/Foot02 子树）+ 左右成对 +
+      Rest 头尾左右镜像联合打分；4级 序列相似度仅作辅助分，不单独决定。
+  最高分须超阈值且与第二候选有明显差距；左右语义不能混；Foot01 不匹 Foot02；
+  蒙皮镜像骨 _s 默认降权，仅当候选本来就带 _s 或用户指定时才接受。
+  不满足时抛 HeelBoneMatchError 并附候选与分数清单，由界面提示手工确认。
+
+角度提取（必须在修改前从原始 Armature 的 Pose 读取）：
+- 对每个匹配脚骨取 pose_bone.matrix_basis.to_quaternion()，θ = 2·atan2(q.x, q.w)
+  并归一到 [-180°, 180°]；检查 q.y、q.z 在容差内，明显 Y/Z 旋转则报错要求先整理 Pose。
+- 左右按角色求平均（foot01_L/R → foot01 等），差值超容差报错；保留符号不取绝对值。
+  三个角度全为 0 时输出警告「当前 Armature 没有高跟鞋脚部旋转，可能未摆好姿势」。
+- 同时输出 angles_rad、angles_deg 与 manifest_fields（如 "-3" / "26" / "-37"）。
+
+高跟鞋 Worker 流水线（heel_weight_worker.py，全部在副本上进行）：
+1. 记录六个脚骨本地 X 转角；快照原 Armature、人体、高跟鞋的
+   matrix_world / matrix_local / matrix_parent_inverse / parent 等显式世界矩阵。
+2. 复制 Armature、身体、高跟鞋为独立副本并解父，直接设 matrix_world 保持世界一致，
+   复制原 Pose 到副本骨架；原对象全程只读，不使用 parent_clear/parent_set(keep_transform)。
+3. 把当前高跟姿态身体烘成世界空间静态网格；用与第二节相同的世界空间 BVH 重心插值，
+   从「高跟形态身体」向原鞋传权重，取前 N 个真实骨骼并归一化。
+4. 把副本骨架的当前 Pose 烘成 Rest（校验关节世界位置一致）。
+5. 在副本骨架上反向施加记录的六个脚骨 X 转角，用解析 LBS 把鞋顶点从高跟形态
+   烘回普通 Rest 形态。
+6. 清空原 Armature 全部 Pose；把鞋副本显式绑回原 Armature：恢复原 matrix_world、
+   parent、parent_type、matrix_parent_inverse，Armature Modifier 指向原 Armature，
+   不残留副本 Armature 引用。
+7. 完整性检查：脚骨已解析、左右角度一致、副本已清理无残留、最终父级/矩阵/父逆恢复、
+   修改器指向正确、权重归一化、影响数在 1～N、权重组全为真实骨骼、几何全为有限值、
+   施加三角度后鞋复现原高跟贴合形态（顶点偏差与身体贴合度在允许范围）。
+   任一检查失败即中止，不保存也不覆盖原工程。
+8. 只写同目录暂存 .blend；普通 Python 控制器（blender_weight.py）校验结构化报告
+   ok / integrity_ok / checks 全真、暂存文件大小一致，再比较源文件 SHA-256 防并发改动，
+   校验通过后先备份再用 os.replace 原子替换；失败清理暂存，原工程不变。
+
+四、新增功能：贴图替换（Unity3D 无损重写）
+----------------------------------------
+
+入口：初始界面「贴图替换（Unity3D）」卡片 / 顶部导航「贴图替换」/ 菜单「工具 → 贴图替换（Unity3D）」
+
+用途：把 .unity3d（AssetBundle）中的某个 Texture2D 贴图替换为指定 PNG 图片，
+其余对象（网格、材质、Shader、GameObject 等）保持原始字节不变，并以原始打包设置重新写出文件。
+核心思路来自「无损重写」原型：
+    env = UnityPy.load(src_bundle)
+    tex = next(o for o in env.objects if o.type.name == "Texture2D").read()
+    tex.set_image(img, target_format=TextureFormat.RGBA32, mipmap_count=13)
+    tex.save()
+    env.file.save(packer="original")
+工具版在此基础上增加了任务校验、目标选择、只读检测、回读校验、备份与原子写回。
+
+界面字段（texture_ui.TextureRepackPage）：
+- 源 .unity3d：待替换贴图的 bundle 文件。
+- 替换 PNG：用于替换的图片；支持 RGB/RGBA 等模式，读取时统一转成 RGBA。
+- 输出 .unity3d：留空 = 校验通过后覆盖源文件；也可另存为新文件（如 xxx_fixed.unity3d）；
+  目标已存在时拒绝覆盖，目标目录必须存在。
+- 目标 Texture2D：默认「自动：第一个 Texture2D」；点击「检测贴图」只读扫描 bundle，
+  列出全部 Texture2D（名称、尺寸、格式、mip 层数）后可在下拉框选择，选择值形如 #1/#2；
+  也可在任务中直接填写名称或 #序号。
+- Mipmap 数量：1～16，默认 13（与原型一致）；图片尺寸不足以生成指定层数时由 UnityPy
+  自动截断并在日志与报告 warnings 中提示实际层数。
+- 覆盖原 .unity3d 前创建备份：默认勾选，备份名 原文件名_bak_YYYYMMDD_HHMMSS.unity3d。
+- 「开始替换贴图」按钮与处理日志区。
+
+处理流程（texture_repack.py，纯 Python，不依赖 Qt）：
+1. 校验任务：源 bundle 与 PNG 存在、二者不能相同、输出路径合法、mipmap 在 1～16。
+2. 读取 PNG 并转为 RGBA，记录尺寸与原图模式。
+3. 用 UnityPy 加载源 bundle（要求仅含单个文件），统计对象类型数量；
+   按选择器找到目标 Texture2D（留空取第一个并在多贴图时给出警告；支持精确/不区分大小写名称与 #序号）。
+4. 记录目标贴图原尺寸/格式/原 mip 数，以及除目标外的全部对象 (path_id, 类型, 原始字节 SHA-256)。
+5. 调用 tex.set_image(img, target_format=RGBA32, mipmap_count=N) 并 tex.save()；
+   读取实际 mipmap 层数，若被截断则记录警告。
+6. 调用 env.file.save(packer="original") 取得新字节，写入输出目录下的隐藏暂存文件
+   .<名称>.repack_stage_<随机>.unity3d（不直接覆盖目标）。
+7. 回读暂存文件并校验（全部通过才允许写回）：
+   single_bundle_file：仍为单个 bundle 文件；
+   objects_preserved：各类型对象数量与处理前一致；
+   texture_count_preserved：Texture2D 数量一致且目标位置有效；
+   texture_dimensions_match：目标贴图宽高等于新 PNG；
+   texture_format_rgba32：目标贴图格式为 RGBA32；
+   mipmap_count_ok：目标回读 mip 数等于实际设置层数且 >=1；
+   pixels_match_png：回读解码后的 RGBA 像素与源 PNG 完全一致；
+   objects_byte_identical：除目标贴图外全部对象原始字节 SHA-256 与处理前一致；
+   source_unchanged：处理期间源 bundle 未被其它程序改动（SHA-256 复核）。
+8. 若覆盖源文件且勾选备份，先 copy2 生成备份；再用 os.replace 原子替换暂存文件到目标。
+   失败时清理暂存文件，源文件/目标文件保持不变。
+注意：UnityPy 的 Environment 在存活期间会持有已加载文件的句柄（Windows 下会导致
+替换/删除失败），因此加载与保存、回读校验分别封装在独立函数作用域内，写回前执行
+gc.collect() 释放句柄。
+
+报告与日志：输出目标贴图编号/名称、替换前后尺寸/格式/mip 层数、对象类型统计、
+9 项 checks、warnings、源/输出文件大小及备份路径。
+验证：使用项目高跟鞋模板 bundle（3 个 Texture2D，604 个对象）与 64×64 测试 PNG 验证：
+新文件输出与覆盖模式（含备份）均通过，9 项回读校验全 True，其余 603 个对象逐字节一致，
+mipmap 由 13 层自动截断为 5 层并给出提示，备份与原文件 SHA-256 一致，无暂存残留。
+另对 86 MB 示例 bundle（4096×4096 单贴图，684 个对象）替换为 234×234 PNG 验证通过。
+
+
+五、为什么权重匹配要在世界空间做（防止缩放/旋转错误）
+-------------------------------------------------
+
+以雨靴工程为例，三对象矩阵本来不同：
+- Armature.matrix_world 含 X 轴90°旋转和0.1缩放。
+- o_body_cf_0.matrix_world 继承该旋转和缩放；其原始局部坐标是约16单位高的人体。
+- shoe.matrix_world 实际是单位矩阵，但 matrix_local 与 matrix_parent_inverse 含10倍尺度/旋转抵消关系；直接看 shoe.scale 得到(1,1,1)会误判。
+错误做法：拿身体局部坐标直接和鞋局部坐标比距离，或把权重乘世界缩放矩阵，或为对齐修改对象矩阵。那会把0.1/10尺度和90°旋转混进几何匹配，产生位置和变形错误。
+正确做法：只在空间位置匹配时分别用各自 matrix_world 变换到共同世界坐标；权重是从源顶点组读出的标量，只做重心插值、取前N、归一化，不参与坐标矩阵乘法；目标矩阵、顶点、修改器一律不改。
+
+
+六、普通 Python 与外部程序/依赖的分工
+----------------------------------
+
+mobanTool 主程序（普通 Python/PySide6）不能直接 import bpy。因此：
+- skin_ui.py / weight_ui.py / texture_ui.py：PySide6 功能页 SkinTransferPage、WeightPage、
+  TextureRepackPage（均嵌入初始界面）及兼容对话框，收集参数、调用控制器、显示日志和结果。
+  WeightPage 发出 angles_ready 信号，与模板填写页联动填入 foot01/foot02/toes01。
+- blender_skin.py / blender_weight.py：校验任务、备份、生成临时 config.json、
+  通过 subprocess 启动外部 Blender：
+    blender --factory-startup --background 源.blend --python-exit-code 3 --python <worker>.py -- config.json report.json
+  解析 stdout 的阶段信息、读取 JSON 报告、校验后原子写回；纯 Python，无 bpy 依赖，可单元测试。
+- blender_skin_worker.py / heel_weight_worker.py：只由 Blender 自带 Python 执行，
+  使用 bpy、mathutils、BVHTree；不依赖 numpy 或第三方 Python 包。
+- heel_bones.py：纯 Python 脚骨分级匹配与歧义报告，Worker 与单元测试共用。
+- texture_repack.py：纯 Python（不依赖 Qt）贴图替换控制器/后端，延迟导入 UnityPy 与 Pillow，
+  提供 validate_texture_task、inspect_bundle、process_texture_task 及任务/结果 dataclass，
+  日志通过 log(level, message) 回调输出，可单元测试。
+- build.spec：datas 把 blender_skin_worker.py、heel_weight_worker.py、heel_bones.py 放到独立的 workers/ 子目录；
+  hiddenimports 包含 skin_ui、blender_skin、weight_ui、blender_weight、heel_bones、
+  texture_ui、texture_repack、UnityPy、PIL 等。
+  打包后 Worker 位于 _internal\workers\，运行时通过 sys._MEIPASS 定位。
+  之所以单独放子目录：Blender 自带 Python 与打包主程序的 CPython 版本不同，
+  若 Worker 直接在 _internal\ 下执行，其 sys.path 会命中主程序打包的 .pyd/DLL
+  并报「Module use of python310.dll conflicts with this version of Python」；
+  放在干净的 workers\ 子目录可让 Blender 只使用自己的标准库。
+  此外，build.spec 通过 collect_data_files('UnityPy') 收集 resources\lzma.tpk，
+  并把 UnityPy 包内的 UnityPyBoost*.pyd 作为 binaries 加入 _internal\UnityPy\，
+  保证打包版贴图替换功能可用。
+- requirements.txt：PySide6、PyInstaller、UnityPy(>=1.25,<2)、Pillow(>=9)。
+
+
+七、雨靴实例验证结果
+-------------------
+
+原工程处理前：
+- Armature 187根骨骼；严格比较 matrix_basis 有174根存在非零微小姿态值。
+- o_body_cf_0：9624顶点，101个有效身体权重组，权重和约1。
+- shoe：39104顶点（左右脚各19552），原190个顶点组，真正有非零权重的只有旧命名 足首.R、ひざ.R、足先EX.R，它们不对应当前 Armature 骨骼，修改器无法按真实骨骼正确驱动。
+处理后：
+- Pose 非单位骨骼0/187，位置/旋转/缩放偏差均为0。
+- shoe 原有旧组全部替换为12个真实骨骼组：
+  cf_J_Foot01_L/R、cf_J_Foot02_L/R、cf_J_Toes01_L/R、cf_J_LegLow01_s_L/R、cf_J_LegLow02_s_L/R、cf_J_LegLow03_s_L/R。
+- 每顶点影响1～4，权重和 0.999999955～1.000000045。
+- 静止时蒙皮后相对原始顶点最大移动约2.8e-8 m。
+- Armature/身体/鞋子的世界、局部、父逆矩阵逐元素未变；网格原始世界顶点及源权重哈希未变；修改器未变。
+- 试摆 cf_J_Foot01_L：左侧（X>0）19552个顶点跟随、最大约54.6 mm，右侧0个移动；cf_J_Foot01_R 对称。Foot02、Toes01 也正确驱动相应区域。
+- 真实 Blender 4.5.3 端到端通过，8项完整性检查全部 True；PyInstaller 重新构建成功。
+
+
+八、高跟鞋分支验证结果
+-------------------
+
+基于真实雨靴工程（D:\HS2Mod\ModWork\blendModel\透明雨靴\头模用工程_新新_清姿态传权重前.blend）
+构造合成高跟姿态（cf_J_Foot01=-3°、cf_J_Foot02=26°、cf_J_Toes01=-37°）验证：
+- 六根脚骨全部解析为标准名，左右角度一致，输出 manifest_fields：foot01=-3、foot02=26、toes01=-37。
+- 9 项完整性检查全部 True；shoe 39104 顶点，影响数 1～4，权重和 0.999999955～1.000000046。
+- 施加三角度复现原高跟贴合形态，顶点最大偏差 0.004338（相对包围盒尺度在容许范围），
+  身体贴合均距 0.023059 → 0.022653（未变差）。
+- 控制器端到端、普通+高跟混合任务、只读解析模式均通过；GUI 角度回填模板联动通过。
+
+
+九、适用范围与限制
+----------------
+
+- 仅修改 .blend 工程的蒙皮数据，不自动导出/替换 .unity3d、不自动重打 zipmod；导出流程仍需另接。
+- 适用于要把旧权重/无权重模型完整改为人体表面驱动的网格；会覆盖目标的全部顶点组。
+- 不适用于本身已有额外饰品骨、头发骨、DynamicBone 专用骨且需要保留自定义权重的模型；那些模型应做增量/选择性重传。
+- 当前直接取人体表面最近面重心插值，不做权重平滑或修形；若目标本身超出人体过多，权重合理但外观穿模仍需先修网格。
+- 高跟鞋分支仅支持纯 X 轴脚骨旋转，且要求左右角度一致；存在明显 Y/Z 旋转或左右不一致时须先整理 Pose 或手工核对脚骨。
+- 贴图替换分支仅处理单个 .unity3d 内的 Texture2D 贴图数据，不新增/删除对象或修改材质引用；
+  bundle 中必须已存在 Texture2D，且需保持单个文件结构；加密或特殊签名的 bundle 可能无法被 UnityPy 读取。
+- 贴图替换的回读校验会把整张图解码回内存（大尺寸贴图如 4096×4096 会占用较多内存与时间）；
+  若替换 PNG 尺寸与原贴图不同，将按 PNG 尺寸重建贴图（默认 mipmap 13 层会按尺寸自动截断）。
+- 必须保证 Blender 版本能打开当前工程；不要使用比源文件更旧的 Blender 保存，否则可能提示 loss of data。
+- 处理时关闭同工程的 Blender GUI 或占用 .unity3d 的其它程序；若文件被占用或后台期间被外部修改，工具会拒绝覆盖。
+- 界面是同步等待式：后台运行期间按钮禁用并显示等待光标，完成后在日志区显示 Worker 阶段信息和完整性检查结果。
+- 命令行/开发测试：在 mobanTool 目录运行 python -m unittest discover -s tests -v
+  （纯 Python 测试不依赖 Blender；贴图替换相关测试使用 resource 模板，需要 UnityPy 与 Pillow）；真实 Worker 需本机 Blender。
+
+
+十、无额外骨骼单材质衣物 Mod 生成（新增）
+--------------------------------------
+
+功能页：ClothesModPage（clothes_mod_ui.py）；核心：clothes_mod.py（generate_clothes_mod）。
+入口：首页第五张卡片「衣物 Mod 生成」、顶部导航「衣物 Mod 生成」、工具菜单同名项；
+SB3U 地址设置：工具菜单「SB3U 工具地址设置...」或功能页「设置...」按钮（Sb3uSettingsDialog），
+持久化到 QSettings 的 sb3u_path；未保存时自动在 工具软件/SB3Utility*、SB3Utility* 等位置查找。
+
+输入：mod 名称、输出目录（必须为空或不存在）、预览图、FBX、贴图、服装类型(A1, 240-247)。
+要求：FBX 的 ImportedFrame 首项为 Armature（标准骨架层级），ImportedMesh 仅一个单材质网格；
+SB3U 目录具备 SB3Utility.dll 与 plugins/（选择 SB3UtilityScript.exe）。
+
+流程：
+1. 复制 resource/衣服mod模板 到输出目录同级的暂存目录；复用 core.process_task 填写 manifest/CSV，
+   把 .unity3d 重命名为 mod 名；删除 abdata/chara 示例 PNG，预览图转 PNG 为 abdata/chara/mod名.png。
+2. UnityPy：设置 AssetBundle.m_Name 与根 GameObject 名称为 mod 名；由于 SB3U 22.3.5 无法解析模板的
+   CmpClothes（OpenMonoBehaviour 返回 NotLoaded，层级变更后保存抛 InvalidCastException），把该
+   MonoBehaviour 原始数据（cmpclothes.raw / cmpclothes.json）暂存到 .work 并从 bundle 中临时摘下。
+3. Python 按模板生成 SB3U 脚本（build_sb3u_script），由 sb3u/runner.ps1 → SB3Utility.ScriptMain 执行：
+   OpenUnity3d → OpenVirtualAnimator(componentIndex=1) → ImportFbx → ImportedEditor.Frames[0]
+   (Armature) → MergeFrame(destParentId=0) → B/1 的 frameId 在合并前取得 → ReplaceMeshRenderer
+   (mesh=ImportedEditor.Meshes[0], frameId=B/1, normals="Replace", bones="Replace")
+   → AddMaterialToEditor(Cabinet.Components[AIT cloth 的索引]) → SetSubMeshMaterial(meshId,0,0)
+   → ImportTexture(path=...) → AddTexture → SetMaterialTexture(id=0, index=7, editor=unityEditor0, texIndex=0)
+   → SaveUnity3d(keepBackup=False, background=False, clearMainAsset=True, pathIDsMode=-1)。
+   sb3u/lib.ps1 负责把工具目录所有托管 DLL 载入当前 AppDomain、创建 ScriptMain、加载 plugins 并补注册
+   SB3UtilityPlugins.dll 中未成功注册的 [Plugin] 构造函数/静态方法。
+4. UnityPy：挂回 CmpClothes 到根 GameObject，写 rendCheckVisible = [B/1 的 SkinnedMeshRenderer]，
+   重新写入 AssetBundle/根名称；渲染网格名/材质/贴图均回读校验。
+5. 校验通过后删除 .work，打包 manifest.xml 与 abdata/** 为 {mod名}.zipmod（ZIP_STORED 仅存储，
+   校验每个 ZipInfo.compress_type 必须为 0），最后把暂存目录整体移入输出目录。
+   输出目录最终仅：abdata/、manifest.xml、{mod名}.zipmod；失败时不改动已有输出（本模块要求输出为空/不存在）。
+
+实现要点：
+- 同一个 ObjectReader 反复 read_typetree/save_typetree 可能拿到旧数据；模板预备阶段对根 GameObject 的
+  「移除 CmpClothes 组件引用 + 改名」合并为一次 save_typetree，避免组件引用被旧数据写回。
+- CmpClothes 原始数据以 bytes 保存；挂回时用 ObjectReader.__new__ 构造带 data 的组件对象，
+  类型沿用模板 SerializedFile.types 中 class_id=114、script_id 匹配的那一项；新 path_id = 当前最大值+1。
+- SB3U 保存后先卸载/重新加载 UnityPy（gc.collect），再写 rendCheckVisible 并最终保存；读回验证
+  GameObject/Transform 层级、SkinnedMeshRenderer、Mesh、Material、Texture2D、CmpClothes 数量与引用。
+- 模板的 rendNormal01/02/03 等其它字段保持原值（按需求只替换 rendCheckVisible）。
+- 测试：tests/test_clothes_mod.py（单元测试 + 本机 SB3U + 样本 FBX 端到端；缺环境自动跳过）。

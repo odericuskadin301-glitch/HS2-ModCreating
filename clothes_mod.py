@@ -1,0 +1,993 @@
+"""无额外骨骼单材质衣物 mod 生成核心逻辑。
+
+流程：
+1. 复制 ``resource/衣服mod模板`` 到输出目录（先在输出目录同级的暂存目录中完成，成功后整体移入）。
+2. 复用 ``core.process_task`` 填写 manifest.xml / CSV，并把模板 .unity3d 重命名为 mod 名。
+3. 清理示例 PNG，把用户预览图转为 PNG 写入 ``abdata/chara/{mod名}.png``。
+4. UnityPy：设置 AssetBundle（及根 GameObject）名称为 mod 名；为了绕过 SB3U 22.3.5
+   对模板 ``CmpClothes`` 脚本解析失败的问题，临时把该 MonoBehaviour 的原始数据保存到工作
+   目录并从包中摘下。
+5. 生成 SB3U 脚本并由 ``sb3u/runner.ps1``（驱动 SB3Utility.ScriptMain）执行：
+   ImportFbx → MergeFrame(Armature 根) → ReplaceMeshRenderer(B/1) → 绑定模板的
+   ``AIT cloth`` 材质 → ImportTexture 并设置材质 mainTex(index=7) → SaveUnity3d。
+6. UnityPy：把保存的 CmpClothes 原始数据挂回根 GameObject，把 ``rendCheckVisible``
+   设为 B/1 下新建的 SkinnedMeshRenderer；重新写入 AssetBundle 名称与根名称，回读校验。
+7. 将 ``abdata`` 与 ``manifest.xml`` 以 ZIP_STORED（仅存储）打包为 ``{mod名}.zipmod``。
+
+所有 UnityPy 操作均在独立作用域读取→释放→写盘，避免 Windows 文件句柄占用。
+"""
+
+from __future__ import annotations
+
+import csv
+import gc
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+from xml.etree import ElementTree
+
+import core
+
+LogFn = Callable[[str, str], None]
+
+TEMPLATE_DIR_NAME = "衣服mod模板"
+MATERIAL_NAME = "AIT cloth"
+MAIN_TEX_PROPERTY_INDEX = 7
+CMPCLOTHES_CLASS = "CmpClothes"
+DEFAULT_MOD_TYPE = 240
+SB3U_TIMEOUT = 900  # 秒
+SKINNED_MESH_RENDERER = 137
+MESH_RENDERER = 23
+RENDERER_CLASS_IDS = (SKINNED_MESH_RENDERER, MESH_RENDERER)
+CLASS_GAME_OBJECT = 1
+CLASS_TRANSFORM = 4
+CLASS_MATERIAL = 21
+CLASS_MONOBEHAVIOUR = 114
+CLASS_ASSETBUNDLE = 142
+CLASS_TEXTURE2D = 28
+CLASS_MESH = 43
+_ZIP_PATH_NOISE = (".zipmod",)
+
+
+class ClothesModError(Exception):
+    """可直接展示给用户的错误。"""
+
+
+@dataclass
+class ClothesModTask:
+    mod_name: str = ""
+    output_dir: str = ""
+    preview_image: str = ""
+    fbx_file: str = ""
+    texture_file: str = ""
+    sb3u_exe: str = ""
+    mod_type: int = DEFAULT_MOD_TYPE
+
+
+@dataclass
+class ClothesModResult:
+    ok: bool = False
+    error: str | None = None
+    zipmod_path: str | None = None
+    bundle_path: str | None = None
+    lines: list[tuple[str, str]] = field(default_factory=list)
+    report: dict[str, Any] = field(default_factory=dict)
+
+
+def app_root() -> Path:
+    """资源根目录：源码运行时为工具目录，PyInstaller 运行时为 _MEIPASS。"""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS)  # type: ignore[attr-defined]
+    return Path(__file__).resolve().parent
+
+
+def template_dir() -> Path:
+    return app_root() / "resource" / TEMPLATE_DIR_NAME
+
+
+def sb3u_runner_path() -> Path:
+    return app_root() / "sb3u" / "runner.ps1"
+
+
+def find_default_sb3u() -> str:
+    """在常见位置查找 SB3UtilityScript.exe（仅作设置默认值，不强制保存）。"""
+    candidates: list[Path] = []
+    for base in (Path.cwd(), app_root(), app_root().parent):
+        for pattern in (
+            "工具软件/SB3Utility*/**/SB3UtilityScript.exe",
+            "SB3Utility*/**/SB3UtilityScript.exe",
+            "tools/SB3Utility*/**/SB3UtilityScript.exe",
+            "SB3UtilityScript.exe",
+        ):
+            try:
+                candidates.extend(sorted(base.glob(pattern)))
+            except OSError:
+                continue
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return ""
+
+
+def _require_unitypy():
+    try:
+        import UnityPy
+        from PIL import Image
+    except ImportError as exc:  # pragma: no cover
+        raise ClothesModError(f"缺少 UnityPy 或 Pillow 依赖：{exc}") from exc
+    return UnityPy, Image
+
+
+def _emit(log: LogFn | None, lines: list[tuple[str, str]], level: str, message: str) -> None:
+    lines.append((level, message))
+    if log is not None:
+        log(level, message)
+
+
+def _resolve_file(raw: str, label: str) -> Path:
+    text = (raw or "").strip().strip('"')
+    if not text:
+        raise ClothesModError(f"请选择{label}")
+    path = Path(text).expanduser()
+    if not path.is_file():
+        raise ClothesModError(f"{label}不存在：{path}")
+    return path.resolve()
+
+
+def _validate_mod_name(name: str) -> None:
+    if not name:
+        raise ClothesModError("mod 名称不能为空")
+    bad = sorted(set(name) & core.INVALID_FILENAME_CHARS)
+    if bad:
+        raise ClothesModError(f"mod 名称包含非法文件名字符：{''.join(bad)}")
+    if name in (".", "..") or name.endswith((" ", ".")):
+        raise ClothesModError("mod 名称不能为 . / ..，且不能以空格或句点结尾")
+    stem = name.split(".")[0].upper()
+    if stem in {"CON", "PRN", "AUX", "NUL"} or (len(stem) == 4 and stem[:3] in {"COM", "LPT"} and stem[3].isdigit()):
+        raise ClothesModError(f"mod 名称是 Windows 保留设备名：{name}")
+
+
+def validate_clothes_task(task: ClothesModTask) -> dict[str, Any]:
+    """校验任务并返回解析后的路径与参数。"""
+    mod_name = (task.mod_name or "").strip()
+    _validate_mod_name(mod_name)
+
+    out_text = (task.output_dir or "").strip().strip('"')
+    if not out_text:
+        raise ClothesModError("请选择输出目录")
+    output = Path(out_text).expanduser().resolve()
+    tmpl = template_dir().resolve()
+    if output == tmpl or tmpl in output.parents or output in tmpl.parents:
+        raise ClothesModError("输出目录不能与模板目录重叠")
+    if output.exists():
+        if not output.is_dir():
+            raise ClothesModError(f"输出路径已存在且不是目录：{output}")
+        if any(output.iterdir()):
+            raise ClothesModError(f"输出目录非空，请选择空目录或新目录（避免覆盖已有文件）：{output}")
+    if not tmpl.is_dir():
+        raise ClothesModError(f"找不到衣物 mod 模板：{tmpl}")
+
+    preview = _resolve_file(task.preview_image, "预览图")
+    fbx = _resolve_file(task.fbx_file, "FBX 文件")
+    texture = _resolve_file(task.texture_file, "贴图文件")
+    sb3u = _resolve_file(task.sb3u_exe, "SB3U 工具")
+    if fbx.suffix.lower() != ".fbx":
+        raise ClothesModError(f"FBX 文件扩展名应为 .fbx：{fbx}")
+    base = sb3u.parent
+    if not (base / "SB3Utility.dll").is_file() or not (base / "plugins" / "UnityPlugin.dll").is_file():
+        raise ClothesModError(
+            "SB3U 路径无效：请在设置中选择 SB3UtilityGUI 目录下的 SB3UtilityScript.exe"
+            f"（同目录需有 SB3Utility.dll 与 plugins）。当前：{sb3u}"
+        )
+    if not sb3u_runner_path().is_file():
+        raise ClothesModError(f"缺少 SB3U 运行脚本：{sb3u_runner_path()}")
+    try:
+        mod_type = int(task.mod_type)
+    except (TypeError, ValueError) as exc:
+        raise ClothesModError("服装类型必须为 240-247") from exc
+    if mod_type not in core.CLOTHES_TYPES:
+        raise ClothesModError("服装类型必须为 240-247")
+
+    Image = _require_pillow()
+    for label, path in (("预览图", preview), ("贴图", texture)):
+        try:
+            with Image.open(path) as im:
+                im.verify()
+        except Exception as exc:
+            raise ClothesModError(f"{label}不是可读取的图片：{path}（{exc}）") from exc
+    return {
+        "mod_name": mod_name,
+        "output": output,
+        "preview": preview,
+        "fbx": fbx,
+        "texture": texture,
+        "sb3u_exe": sb3u,
+        "mod_type": mod_type,
+        "template": tmpl,
+    }
+
+
+def _require_pillow():
+    try:
+        from PIL import Image
+    except ImportError as exc:  # pragma: no cover
+        raise ClothesModError(f"缺少 Pillow 依赖：{exc}") from exc
+    return Image
+
+
+def _save_image_as_png(src: Path, dst: Path) -> tuple[int, int]:
+    Image = _require_pillow()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with Image.open(src) as im:
+            im.load()
+            rgba = im.convert("RGBA")
+            rgba.save(dst, format="PNG")
+            return rgba.size
+    except Exception as exc:
+        raise ClothesModError(f"转换图片失败：{src}（{exc}）") from exc
+
+
+def _serialized_file(env):
+    seen = []
+    for top in env.files.values():
+        inner = getattr(top, "files", None)
+        if inner:
+            for child in inner.values():
+                if hasattr(child, "objects") and hasattr(child, "types") and child not in seen:
+                    seen.append(child)
+        elif hasattr(top, "objects") and hasattr(top, "types") and top not in seen:
+            seen.append(top)
+    if len(seen) != 1:
+        raise ClothesModError(f"bundle 应仅包含 1 个序列化文件，实际 {len(seen)} 个")
+    return seen[0]
+
+
+def _monoscript_class(sf, mono_tt: dict[str, Any]) -> str:
+    ref = (mono_tt.get("m_Script") or {}).get("m_PathID", 0)
+    obj = sf.objects.get(ref)
+    if obj is None:
+        return ""
+    try:
+        return str(obj.read_typetree().get("m_ClassName", "") or "")
+    except Exception:
+        return ""
+
+
+def _find_cmpclothes(sf) -> tuple[Any | None, dict[str, Any] | None]:
+    found_obj = None
+    found_tt = None
+    for obj in list(sf.objects.values()):
+        if obj.class_id != CLASS_MONOBEHAVIOUR:
+            continue
+        try:
+            tt = obj.read_typetree()
+        except Exception:
+            continue
+        if _monoscript_class(sf, tt) == CMPCLOTHES_CLASS:
+            if found_obj is not None:
+                raise ClothesModError("bundle 中存在多个 CmpClothes 组件")
+            found_obj, found_tt = obj, tt
+    return found_obj, found_tt
+
+
+def _hierarchy(sf) -> dict[str, Any]:
+    go_names: dict[int, str] = {}
+    tr_go: dict[int, int] = {}
+    tr_children: dict[int, list[int]] = {}
+    go_transform: dict[int, int] = {}
+    for obj in list(sf.objects.values()):
+        if obj.class_id == CLASS_GAME_OBJECT:
+            tt = obj.read_typetree()
+            go_names[obj.path_id] = str(tt.get("m_Name", "") or "")
+            for comp in tt.get("m_Component", []) or []:
+                cid = (comp.get("component") or {}).get("m_PathID", 0)
+                co = sf.objects.get(cid)
+                if co is not None and co.class_id == CLASS_TRANSFORM:
+                    go_transform[obj.path_id] = cid
+        elif obj.class_id == CLASS_TRANSFORM:
+            tt = obj.read_typetree()
+            tr_go[obj.path_id] = (tt.get("m_GameObject") or {}).get("m_PathID", 0)
+            tr_children[obj.path_id] = [(c or {}).get("m_PathID", 0) for c in (tt.get("m_Children") or [])]
+    return {
+        "go_names": go_names,
+        "tr_go": tr_go,
+        "tr_children": tr_children,
+        "go_transform": go_transform,
+    }
+
+
+def _tr_name(h: dict[str, Any], tr_pid: int) -> str:
+    return h["go_names"].get(h["tr_go"].get(tr_pid, 0), "")
+
+
+def _child_tr(h: dict[str, Any], parent_tr: int, name: str) -> int | None:
+    for cid in h["tr_children"].get(parent_tr, []):
+        if _tr_name(h, cid) == name:
+            return cid
+    return None
+
+
+def _component_objects(sf, go_pid: int) -> list[Any]:
+    go = sf.objects.get(go_pid)
+    if go is None:
+        return []
+    out = []
+    for comp in go.read_typetree().get("m_Component", []) or []:
+        cid = (comp.get("component") or {}).get("m_PathID", 0)
+        co = sf.objects.get(cid)
+        if co is not None:
+            out.append(co)
+    return out
+
+
+def _save_env_bytes(env) -> bytes:
+    data = env.file.save(packer="original")
+    if isinstance(data, str):
+        data = Path(data).read_bytes()
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise ClothesModError("UnityPy 保存结果为空")
+    return bytes(data)
+
+
+def _write_bundle_bytes(bundle: Path, data: bytes) -> None:
+    tmp = bundle.with_name(f".{bundle.stem}.tmp_{uuid.uuid4().hex[:8]}{bundle.suffix}")
+    tmp.write_bytes(data)
+    try:
+        os.replace(tmp, bundle)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _prepare_for_sb3u(bundle: Path, mod_name: str, work_dir: Path) -> dict[str, Any]:
+    """UnityPy：改名并临时摘下 CmpClothes，为 SB3U 保存让路。"""
+    UnityPy, _Image = _require_unitypy()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    env = UnityPy.load(str(bundle))
+    sf = _serialized_file(env)
+    mb_obj, mb_tt = _find_cmpclothes(sf)
+    if mb_obj is None or mb_tt is None:
+        raise ClothesModError("模板中未找到 CmpClothes MonoBehaviour")
+    raw = mb_obj.get_raw_data()
+    (work_dir / "cmpclothes.raw").write_bytes(raw)
+    meta: dict[str, Any] = {
+        "mod_name": mod_name,
+        "path_id": int(mb_obj.path_id),
+        "root_go": int((mb_tt.get("m_GameObject") or {}).get("m_PathID", 0)),
+        "type_index": -1,
+        "script_id": "",
+    }
+    st = mb_obj.serialized_type
+    if st is not None:
+        try:
+            meta["type_index"] = sf.types.index(st)
+        except ValueError:
+            meta["type_index"] = -1
+        sid = getattr(st, "script_id", None)
+        if sid:
+            meta["script_id"] = bytes(sid).hex()
+
+    root_go = sf.objects.get(meta["root_go"])
+    if root_go is None or root_go.class_id != CLASS_GAME_OBJECT:
+        raise ClothesModError("CmpClothes 的 m_GameObject 不是有效的 GameObject")
+    h = _hierarchy(sf)
+    root_tr = h["go_transform"].get(root_go.path_id)
+    if root_tr is None:
+        raise ClothesModError("找不到模板根对象的 Transform")
+    meta["root_transform"] = int(root_tr)
+
+    # 从其它 GameObject 的组件表中移除对 CmpClothes 的引用（根对象随后与改名合并为一次保存，
+    # 避免同一对象反复 save_typetree 时读到旧层级数据）。
+    for obj in list(sf.objects.values()):
+        if obj.class_id != CLASS_GAME_OBJECT or obj.path_id == root_go.path_id:
+            continue
+        tt = obj.read_typetree()
+        comps = tt.get("m_Component", []) or []
+        new_comps = [c for c in comps if (c.get("component") or {}).get("m_PathID", 0) != mb_obj.path_id]
+        if len(new_comps) != len(comps):
+            tt["m_Component"] = new_comps
+            obj.save_typetree(tt)
+
+    del sf.objects[mb_obj.path_id]
+
+    # 记录 AIT cloth 材质的 pathID 以及它在 SB3U Cabinet.Components 中的索引
+    # （UnityPy 保存时按 pathID 升序写入，SB3U 的组件索引与该顺序一致）。
+    material_pids = []
+    for obj in sf.objects.values():
+        if obj.class_id == CLASS_MATERIAL:
+            try:
+                name = str(obj.read_typetree().get("m_Name", "") or "")
+            except Exception:
+                continue
+            if name.strip().lower() == MATERIAL_NAME.lower():
+                material_pids.append(obj.path_id)
+    if len(material_pids) != 1:
+        raise ClothesModError(f"模板中应有且仅有 1 个名为 {MATERIAL_NAME} 的材质，实际 {len(material_pids)} 个")
+    meta["material_pid"] = int(material_pids[0])
+    meta["material_component_index"] = int(sorted(sf.objects.keys()).index(material_pids[0]))
+
+    ab_objs = [o for o in sf.objects.values() if o.class_id == CLASS_ASSETBUNDLE]
+    if len(ab_objs) != 1:
+        raise ClothesModError(f"bundle 中应有且仅有 1 个 AssetBundle 对象，实际 {len(ab_objs)} 个")
+    ab_tt = ab_objs[0].read_typetree()
+    ab_tt["m_Name"] = mod_name
+    ab_objs[0].save_typetree(ab_tt)
+    root_tt = root_go.read_typetree()
+    root_tt["m_Component"] = [
+        c for c in (root_tt.get("m_Component", []) or [])
+        if (c.get("component") or {}).get("m_PathID", 0) != meta["path_id"]
+    ]
+    root_tt["m_Name"] = mod_name
+    root_go.save_typetree(root_tt)
+
+    data = _save_env_bytes(env)
+    del env
+    gc.collect()
+    _write_bundle_bytes(bundle, data)
+    (work_dir / "cmpclothes.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    return meta
+
+
+def _sb3_quote(path: Path | str) -> str:
+    s = str(path)
+    if '"' in s or "\n" in s or "\r" in s:
+        raise ClothesModError(f"路径中不能包含双引号或换行：{s}")
+    return f'"{s}"'
+
+
+def build_sb3u_script(
+    bundle: Path,
+    fbx_file: Path,
+    texture_png: Path,
+    material_component_index: int,
+) -> str:
+    """按模板生成 SB3U 脚本（供 SB3Utility.ScriptMain 执行）。"""
+    lines = [
+        "// Auto-generated by HS2 Mod Tool: no-extra-bone single-material clothes mod",
+        f"unityParser0 = OpenUnity3d(path={_sb3_quote(bundle)})",
+        "unityEditor0 = Unity3dEditor(parser=unityParser0)",
+        "virtualAnimator0 = unityEditor0.OpenVirtualAnimator(componentIndex=1)",
+        "animatorEditor0 = AnimatorEditor(parser=virtualAnimator0)",
+        "// remember B/1 before merging the FBX hierarchy (avoid name collisions with bones)",
+        "frameId = animatorEditor0.GetFrameId(\"1\")",
+        f"fbx0 = ImportFbx(path={_sb3_quote(fbx_file)}, averageNormals=True, negateQuaternionFlips=True, forceTypeSampled=True)",
+        "imported0 = ImportedEditor(fbx0)",
+        "// ImportedFrame[0] must be the Armature root of the FBX hierarchy",
+        "armature0 = imported0.Frames[0]",
+        "unityEditor0.BeginTransfer()",
+        "animatorEditor0.MergeFrame(srcFrame=armature0, destParentId=0)",
+        "unityEditor0.EndTransfer()",
+        "// single mesh -> B/1, bound to bones with the same names under the imported Armature",
+        "meshId = animatorEditor0.ReplaceMeshRenderer(mesh=imported0.Meshes[0], frameId=frameId, merge=True, normals=\"Replace\", bones=\"Replace\", targetFullMesh=False)",
+        "// template material 'AIT cloth' (Cabinet.Components is sorted by pathID)",
+        f"animatorEditor0.AddMaterialToEditor(unityEditor0.Parser.Cabinet.Components[{int(material_component_index)}])",
+        "animatorEditor0.SetSubMeshMaterial(meshId=meshId, subMeshId=0, material=0)",
+        f"image0 = ImportTexture(path={_sb3_quote(texture_png)})",
+        "animatorEditor0.AddTexture(image=image0)",
+        f"animatorEditor0.SetMaterialTexture(id=0, index={MAIN_TEX_PROPERTY_INDEX}, editor=unityEditor0, texIndex=0)",
+        "unityEditor0.SaveUnity3d(keepBackup=False, backupExtension=\".unit-y3d\", background=False, clearMainAsset=True, pathIDsMode=-1)",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _decode_output(raw: bytes) -> str:
+    for enc in ("utf-8", "mbcs"):
+        try:
+            return raw.decode(enc)
+        except Exception:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _run_sb3u(
+    sb3u_exe: Path,
+    script_path: Path,
+    log: LogFn | None,
+    lines: list[tuple[str, str]],
+) -> str:
+    shell = shutil.which("powershell.exe") or shutil.which("powershell")
+    if not shell:
+        raise ClothesModError("找不到 Windows PowerShell（powershell.exe），SB3U 脚本需要它来加载工具插件")
+    cmd = [
+        shell,
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(sb3u_runner_path()),
+        "-ScriptPath",
+        str(script_path),
+        "-ExePath",
+        str(sb3u_exe),
+    ]
+    started = time.time()
+    _emit(log, lines, "info", f"执行 SB3U 脚本（{sb3u_exe.name}）...")
+    popen_kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=SB3U_TIMEOUT, **popen_kwargs)
+    except subprocess.TimeoutExpired as exc:
+        raise ClothesModError(f"SB3U 执行超时（{SB3U_TIMEOUT} 秒）") from exc
+    out = _decode_output(proc.stdout or b"").strip()
+    err = _decode_output(proc.stderr or b"").strip()
+    combined = "\n".join(part for part in (out, err) if part)
+    elapsed = time.time() - started
+    if proc.returncode != 0 or "SB3U ERROR" in combined or "SB3U OK" not in combined:
+        tail = combined[-2500:] if combined else f"exit code {proc.returncode}"
+        _emit(log, lines, "error", f"SB3U 执行失败（{elapsed:.1f}s）：{tail}")
+        raise ClothesModError(f"SB3U 导入失败（{elapsed:.1f}s）：{tail}")
+    for row in combined.splitlines():
+        row = row.strip()
+        if row:
+            _emit(log, lines, "info", f"  SB3U: {row}")
+    _emit(log, lines, "info", f"SB3U 导入并保存完成（{elapsed:.1f}s）")
+    return combined
+
+
+def _read_text(path: Path) -> str:
+    raw = path.read_bytes()
+    for enc in ("utf-8-sig", "utf-8", "cp932", "gbk", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _line_lookup(rows: list[list[str]], key: str) -> tuple[int, list[str]]:
+    """在 CSV 中按列名找到数据行（返回 (列索引, 数据行)）。"""
+    for i, row in enumerate(rows):
+        names = [c.strip().lower() for c in row]
+        if key in names:
+            for data in rows[i + 1:]:
+                if any(c.strip() for c in data):
+                    return names.index(key), data
+            break
+    raise ClothesModError(f"CSV 中未找到 {key} 列或数据行")
+
+
+def _verify_text_files(stage: Path, mod_name: str, mod_type: int) -> None:
+    manifest = stage / "manifest.xml"
+    if not manifest.is_file():
+        raise ClothesModError("缺少 manifest.xml")
+    root = ElementTree.parse(manifest).getroot()
+    for tag in ("guid", "name", "author"):
+        if (root.findtext(tag) or "").strip() != mod_name:
+            raise ClothesModError(f"manifest.xml 的 <{tag}> 未写入 mod 名")
+    files = core.locate_files(stage)
+    if len(files["csv"]) != 1:
+        raise ClothesModError(f"应有 1 个 CSV，实际 {len(files['csv'])} 个")
+    rows = list(csv.reader(io.StringIO(_read_text(files["csv"][0]))))
+    if not rows or not rows[0] or rows[0][0].strip() != str(mod_type):
+        raise ClothesModError(f"CSV 的 A1 服装分类不是 {mod_type}")
+    checks = {"Name": mod_name, "MainData": mod_name, "ThumbTex": mod_name,
+              "MainAB": f"chara/{mod_name}.unity3d"}
+    for key, expected in checks.items():
+        idx, data = _line_lookup(rows, key.lower())
+        if idx >= len(data) or data[idx].strip() != expected:
+            got = data[idx].strip() if idx < len(data) else ""
+            raise ClothesModError(f"CSV 的 {key} 应为 {expected}，实际为 {got}")
+    id_idx, data = _line_lookup(rows, "id")
+    if id_idx >= len(data) or not data[id_idx].strip().isdigit():
+        raise ClothesModError("CSV 的 ID 未写入数字")
+
+
+def _verify_preview(stage: Path, mod_name: str) -> None:
+    chara = stage / "abdata" / "chara"
+    pngs = sorted(p.name for p in chara.glob("*.png"))
+    if pngs != [f"{mod_name}.png"]:
+        raise ClothesModError(f"abdata/chara 下的 PNG 应为且仅为 {mod_name}.png，实际为 {pngs}")
+
+
+def _reattach_cmpclothes(bundle: Path, work_dir: Path, mod_name: str,
+                         log: LogFn | None, lines: list[tuple[str, str]]) -> dict[str, Any]:
+    """UnityPy：挂回 CmpClothes、设置 rendCheckVisible、恢复名称并保存。"""
+    UnityPy, _Image = _require_unitypy()
+    from UnityPy.enums import ClassIDType
+    from UnityPy.files.ObjectReader import ObjectReader
+
+    meta = json.loads((work_dir / "cmpclothes.json").read_text(encoding="utf-8"))
+    raw = (work_dir / "cmpclothes.raw").read_bytes()
+
+    # ---- pass 1: 挂回组件与名称 ----
+    env = UnityPy.load(str(bundle))
+    sf = _serialized_file(env)
+    h = _hierarchy(sf)
+    root_go_pid = int(meta["root_go"])
+    root_tr = h["go_transform"].get(root_go_pid)
+    if root_tr is None:
+        raise ClothesModError("SB3U 保存后找不到根对象的 Transform")
+    b_tr = _child_tr(h, root_tr, "B")
+    b1_tr = _child_tr(h, b_tr, "1") if b_tr is not None else None
+    if b1_tr is None:
+        raise ClothesModError("SB3U 保存后找不到 B/1/ 节点")
+    armature_tr = _child_tr(h, root_tr, "Armature")
+    if armature_tr is None:
+        raise ClothesModError("SB3U 保存后根对象下未找到 Armature：请确认 FBX 的 ImportedFrame 首项为 Armature")
+    renderers = [o for o in _component_objects(sf, h["tr_go"][b1_tr]) if o.class_id in RENDERER_CLASS_IDS]
+    if len(renderers) != 1:
+        raise ClothesModError(f"B/1/ 下应有 1 个 MeshRenderer/SkinnedMeshRenderer，实际 {len(renderers)} 个")
+    renderer = renderers[0]
+
+    type_obj = None
+    for t in sf.types:
+        if t.class_id != CLASS_MONOBEHAVIOUR:
+            continue
+        sid = getattr(t, "script_id", None)
+        if meta.get("script_id") and sid and bytes(sid).hex() == meta["script_id"]:
+            type_obj = t
+            break
+    if type_obj is None:
+        idx = int(meta.get("type_index", -1))
+        if 0 <= idx < len(sf.types) and sf.types[idx].class_id == CLASS_MONOBEHAVIOUR:
+            type_obj = sf.types[idx]
+    if type_obj is None:
+        raise ClothesModError("SB3U 保存后 bundle 中找不到 CmpClothes 的类型定义（ScriptID/type index）")
+
+    new_pid = max(sf.objects.keys()) + 1
+    mbr = ObjectReader.__new__(ObjectReader)
+    mbr.assets_file = sf
+    mbr.reader = None
+    mbr.path_id = new_pid
+    mbr.type_id = sf.types.index(type_obj)
+    mbr.serialized_type = type_obj
+    mbr.class_id = CLASS_MONOBEHAVIOUR
+    mbr.type = ClassIDType.MonoBehaviour
+    mbr.byte_start = 0
+    mbr.byte_size = len(raw)
+    mbr.is_destroyed = None
+    mbr.is_stripped = None
+    mbr.data = raw
+    sf.objects[new_pid] = mbr
+
+    root_go = sf.objects[root_go_pid]
+    root_tt = root_go.read_typetree()
+    comps = root_tt.get("m_Component", []) or []
+    if not any((c.get("component") or {}).get("m_PathID", 0) == new_pid for c in comps):
+        comps.append({"component": {"m_FileID": 0, "m_PathID": new_pid}})
+    root_tt["m_Component"] = comps
+    root_tt["m_Name"] = mod_name
+    root_go.save_typetree(root_tt)
+
+    ab_pids = [pid for pid, o in sf.objects.items() if o.class_id == CLASS_ASSETBUNDLE]
+    if len(ab_pids) != 1:
+        raise ClothesModError(f"bundle 中应有且仅有 1 个 AssetBundle 对象，实际 {len(ab_pids)} 个")
+    ab = sf.objects[ab_pids[0]]
+    ab_tt = ab.read_typetree()
+    ab_tt["m_Name"] = mod_name
+    ab.save_typetree(ab_tt)
+
+    data = _save_env_bytes(env)
+    del env
+    gc.collect()
+    _write_bundle_bytes(bundle, data)
+
+    # ---- pass 2: 写 rendCheckVisible（重新加载后按类型树写字段） ----
+    env = UnityPy.load(str(bundle))
+    sf = _serialized_file(env)
+    mb_obj, mb_tt = _find_cmpclothes(sf)
+    if mb_obj is None or mb_tt is None:
+        raise ClothesModError("挂回后未能找到 CmpClothes 组件")
+    mb_tt["rendCheckVisible"] = [{"m_FileID": 0, "m_PathID": int(renderer.path_id)}]
+    mb_tt["m_GameObject"] = {"m_FileID": 0, "m_PathID": root_go_pid}
+    mb_obj.save_typetree(mb_tt)
+    data = _save_env_bytes(env)
+    del env
+    gc.collect()
+    _write_bundle_bytes(bundle, data)
+    return {
+        "mb_path_id": int(mb_obj.path_id),
+        "renderer_pid": int(renderer.path_id),
+        "renderer_type": str(renderer.type.name),
+        "root_go": root_go_pid,
+    }
+
+
+def _verify_bundle(bundle: Path, mod_name: str) -> dict[str, Any]:
+    UnityPy, _Image = _require_unitypy()
+    env = UnityPy.load(str(bundle))
+    try:
+        sf = _serialized_file(env)
+        counts: dict[str, int] = {}
+        for obj in sf.objects.values():
+            counts[obj.type.name] = counts.get(obj.type.name, 0) + 1
+
+        ab_objs = [o for o in sf.objects.values() if o.class_id == CLASS_ASSETBUNDLE]
+        if len(ab_objs) != 1:
+            raise ClothesModError("AssetBundle 对象数量异常")
+        ab_name = str(ab_objs[0].read_typetree().get("m_Name", ""))
+
+        h = _hierarchy(sf)
+        root_candidates = [pid for pid in h["go_transform"] if h["go_names"].get(pid) == mod_name]
+        if len(root_candidates) != 1:
+            # 兼容：取 CmpClothes 所在的 GameObject 作为根
+            mb_obj, _tt = _find_cmpclothes(sf)
+            if mb_obj is None:
+                raise ClothesModError("找不到 CmpClothes 组件")
+            root_candidates = [(_tt.get("m_GameObject") or {}).get("m_PathID", 0)]
+        root_go_pid = int(root_candidates[0])
+        root_tr = h["go_transform"].get(root_go_pid)
+        if root_tr is None:
+            raise ClothesModError("找不到根对象的 Transform")
+        root_name = h["go_names"].get(root_go_pid, "")
+        root_children = sorted(_tr_name(h, c) for c in h["tr_children"].get(root_tr, []))
+        b_tr = _child_tr(h, root_tr, "B")
+        b1_tr = _child_tr(h, b_tr, "1") if b_tr is not None else None
+        if b1_tr is None:
+            raise ClothesModError("找不到 B/1/ 节点")
+        armature_tr = _child_tr(h, root_tr, "Armature")
+        if armature_tr is None or not h["tr_children"].get(armature_tr):
+            raise ClothesModError("根对象下缺少带骨骼的 Armature 层级")
+
+        renderers = [o for o in _component_objects(sf, h["tr_go"][b1_tr]) if o.class_id in RENDERER_CLASS_IDS]
+        if len(renderers) != 1:
+            raise ClothesModError(f"B/1/ 下应有 1 个 Renderer，实际 {len(renderers)} 个")
+        renderer = renderers[0]
+        rtt = renderer.read_typetree()
+        mesh_pid = (rtt.get("m_Mesh") or {}).get("m_PathID", 0)
+        mesh_obj = sf.objects.get(mesh_pid)
+        if mesh_obj is None:
+            raise ClothesModError("B/1/ 的 Renderer 没有有效 Mesh")
+        mtt = mesh_obj.read_typetree()
+        vertex_count = int(((mtt.get("m_VertexData") or {}).get("m_VertexCount")) or 0)
+        submesh_count = len(mtt.get("m_SubMeshes", []) or [])
+        mesh_name = str(mtt.get("m_Name", "") or "")
+        mats = rtt.get("m_Materials", []) or []
+        if len(mats) != 1:
+            raise ClothesModError(f"B/1/ 的网格应只挂 1 个材质（单材质），实际 {len(mats)} 个")
+        mat_pid = (mats[0] or {}).get("m_PathID", 0)
+        mat_obj = sf.objects.get(mat_pid)
+        if mat_obj is None or mat_obj.class_id != CLASS_MATERIAL:
+            raise ClothesModError("Renderer 的材质引用无效")
+        mat_tt = mat_obj.read_typetree()
+        mat_name = str(mat_tt.get("m_Name", "") or "")
+        if mat_name.strip().lower() != MATERIAL_NAME.lower():
+            raise ClothesModError(f"网格材质应为 {MATERIAL_NAME}，实际为 {mat_name}")
+        main_tex_pid = 0
+        for pair in mat_tt.get("m_SavedProperties", {}).get("m_TexEnvs", []) or []:
+            if pair and str(pair[0]).lower() == "_maintex":
+                main_tex_pid = (pair[1].get("m_Texture") or {}).get("m_PathID", 0)
+                break
+        tex_obj = sf.objects.get(main_tex_pid)
+        if tex_obj is None or tex_obj.class_id != CLASS_TEXTURE2D:
+            raise ClothesModError("AIT cloth 材质的 mainTex(_MainTex) 未指向导入的贴图")
+        ttt = tex_obj.read_typetree()
+        tex_name = str(ttt.get("m_Name", "") or "")
+        tex_w = int(ttt.get("m_Width", 0) or 0)
+        tex_h = int(ttt.get("m_Height", 0) or 0)
+        if tex_name != mod_name:
+            raise ClothesModError(f"导入贴图名称应为 {mod_name}，实际为 {tex_name}")
+        if tex_w <= 0 or tex_h <= 0:
+            raise ClothesModError("导入贴图尺寸无效")
+
+        bones = rtt.get("m_Bones", []) or []
+        root_bone_pid = (rtt.get("m_RootBone") or {}).get("m_PathID", 0)
+        if renderer.class_id != SKINNED_MESH_RENDERER or not bones:
+            raise ClothesModError("B/1/ 未生成带骨骼的 SkinnedMeshRenderer（请检查 FBX 权重与 Armature 骨骼名）")
+        if root_bone_pid != armature_tr:
+            raise ClothesModError("SkinnedMeshRenderer 的 RootBone 不是导入的 Armature")
+
+        mb_obj, mb_tt = _find_cmpclothes(sf)
+        if mb_obj is None or mb_tt is None:
+            raise ClothesModError("找不到 CmpClothes 组件")
+        rcv = mb_tt.get("rendCheckVisible", []) or []
+        rcv_pids = [(r or {}).get("m_PathID", 0) for r in rcv]
+        if rcv_pids != [int(renderer.path_id)]:
+            raise ClothesModError(f"rendCheckVisible 未指向 B/1 的 Renderer：{rcv_pids}")
+        if (mb_tt.get("m_GameObject") or {}).get("m_PathID", 0) != root_go_pid:
+            raise ClothesModError("CmpClothes 未挂在根 GameObject 上")
+
+        if counts.get("SkinnedMeshRenderer", 0) != 1 or counts.get("Mesh", 0) != 1:
+            raise ClothesModError(f"网格/Renderer 数量异常：{counts}")
+        if counts.get("Material", 0) != 1 or counts.get("Texture2D", 0) != 1:
+            raise ClothesModError(f"材质/贴图数量异常：{counts}")
+        if ab_name != mod_name:
+            raise ClothesModError(f"AssetBundle 名称应为 {mod_name}，实际为 {ab_name}")
+        if root_name != mod_name:
+            raise ClothesModError(f"根 GameObject 名称应为 {mod_name}，实际为 {root_name}")
+
+        return {
+            "assetbundle_name": ab_name,
+            "root_name": root_name,
+            "root_children": root_children,
+            "armature_frame": int(armature_tr),
+            "armature_bones_rooted": int(h["tr_go"].get(armature_tr, 0)),
+            "renderer": {
+                "path_id": int(renderer.path_id),
+                "type": str(renderer.type.name),
+                "bones": len(bones),
+                "root_bone": int(root_bone_pid),
+            },
+            "mesh": {
+                "path_id": int(mesh_pid), "name": mesh_name, "vertices": vertex_count,
+                "submeshes": submesh_count,
+            },
+            "material": {"path_id": int(mat_pid), "name": mat_name},
+            "texture": {"path_id": int(main_tex_pid), "name": tex_name,
+                        "width": tex_w, "height": tex_h},
+            "cmpclothes": {"path_id": int(mb_obj.path_id),
+                           "rendCheckVisible": rcv_pids,
+                           "rendNormal01": [(r or {}).get("m_PathID", 0)
+                                            for r in (mb_tt.get("rendNormal01", []) or [])]},
+            "counts": counts,
+        }
+    finally:
+        del env
+        gc.collect()
+
+
+def _build_zipmod(stage: Path, mod_name: str) -> tuple[Path, list[str]]:
+    zip_path = stage / f"{mod_name}.zipmod"
+    if zip_path.exists():
+        zip_path.unlink()
+    manifest = stage / "manifest.xml"
+    if not manifest.is_file():
+        raise ClothesModError("打包失败：缺少 manifest.xml")
+    files: list[tuple[Path, str]] = [(manifest, "manifest.xml")]
+    abdata = stage / "abdata"
+    if not abdata.is_dir():
+        raise ClothesModError("打包失败：缺少 abdata 目录")
+    for path in sorted(p for p in abdata.rglob("*") if p.is_file()):
+        rel = path.relative_to(stage).as_posix()
+        if rel.endswith(_ZIP_PATH_NOISE):
+            continue
+        files.append((path, rel))
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+        for path, arc in files:
+            zf.write(path, arc)
+    # 回读校验：仅存储、仅 manifest.xml 与 abdata/
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = zf.infolist()
+        names = [i.filename for i in infos]
+        if any(i.compress_type != zipfile.ZIP_STORED for i in infos):
+            raise ClothesModError("zipmod 校验失败：存在非 STORED 条目")
+        if set(names) != {arc for _, arc in files}:
+            raise ClothesModError("zipmod 校验失败：条目列表不一致")
+        if not all(n == "manifest.xml" or n.startswith("abdata/") for n in names):
+            raise ClothesModError("zipmod 校验失败：只应包含 manifest.xml 与 abdata/")
+    return zip_path, names
+
+
+def _remove_tree(path: Path) -> None:
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def generate_clothes_mod(task: ClothesModTask, log: LogFn | None = None) -> ClothesModResult:
+    """生成无额外骨骼单材质衣物 mod；失败时不改动已存在的输出目录。"""
+    lines: list[tuple[str, str]] = []
+    result = ClothesModResult(ok=False, lines=lines)
+
+    def emit(level: str, message: str) -> None:
+        _emit(log, lines, level, message)
+
+    stage: Path | None = None
+    output: Path | None = None
+    try:
+        cfg = validate_clothes_task(task)
+        mod_name = cfg["mod_name"]
+        output = cfg["output"]
+        output.parent.mkdir(parents=True, exist_ok=True)
+        stage = output.parent / f".{output.name}.clothes_stage_{uuid.uuid4().hex[:10]}"
+        while stage.exists():
+            stage = output.parent / f".{output.name}.clothes_stage_{uuid.uuid4().hex[:10]}"
+
+        emit("info", f"开始生成无额外骨骼单材质衣物 mod：{mod_name}")
+        emit("info", f"输出目录：{output}")
+        emit("info", "步骤 1/6：复制模板到暂存目录")
+        shutil.copytree(cfg["template"], stage)
+        files = core.locate_files(stage)
+        if not files["manifest"] or len(files["unity3d"]) != 1 or len(files["csv"]) != 1:
+            raise ClothesModError(
+                f"模板文件不符合预期：manifest {len(files['manifest'])}、csv {len(files['csv'])}、"
+                f"unity3d {len(files['unity3d'])}（应各 1 个）"
+            )
+
+        emit("info", "步骤 2/6：复用模板填写模块（manifest/CSV/服装分类/.unity3d 重命名）")
+        fill = core.process_task(
+            core.ModTask(
+                template_type=core.TemplateType.CLOTHES.value,
+                mod_name=mod_name,
+                mod_address=str(stage),
+                mod_type=int(cfg["mod_type"]),
+            ),
+            log=log,
+        )
+        if not fill.ok:
+            raise ClothesModError(fill.error or "模板填写失败")
+
+        bundle = stage / "abdata" / "chara" / f"{mod_name}.unity3d"
+        if not bundle.is_file():
+            raise ClothesModError(f"填写模板后找不到 .unity3d：{bundle}")
+
+        # 预览图：删除示例 PNG，把用户预览图转 PNG 并以 mod 名写入
+        chara_dir = stage / "abdata" / "chara"
+        for stale in chara_dir.glob("*.png"):
+            stale.unlink()
+        preview_dst = chara_dir / f"{mod_name}.png"
+        _save_image_as_png(cfg["preview"], preview_dst)
+
+        work = stage / ".work"
+        work.mkdir(parents=True, exist_ok=True)
+        tex_png = work / f"{mod_name}.png"
+        tex_size = _save_image_as_png(cfg["texture"], tex_png)
+
+        emit("info", "步骤 3/6：UnityPy 设置 AssetBundle 名称并暂存 CmpClothes（SB3U 无法解析该模板脚本）")
+        meta = _prepare_for_sb3u(bundle, mod_name, work)
+        emit("info", f"  AssetBundle 名称 -> {mod_name}；AIT cloth 在 SB3U 组件表中的索引 = {meta['material_component_index']}")
+
+        emit("info", "步骤 4/6：生成并执行 SB3U 脚本（Armature 骨骼、单网格 -> B/1/、AIT cloth 材质与 mainTex）")
+        script_text = build_sb3u_script(bundle, cfg["fbx"], tex_png, int(meta["material_component_index"]))
+        script_path = work / "sb3u_script.txt"
+        script_path.write_text(script_text, encoding="utf-8-sig")
+        emit("info", "生成的 SB3U 脚本：\n" + script_text.rstrip())
+        _run_sb3u(cfg["sb3u_exe"], script_path, log, lines)
+        if not bundle.is_file() or bundle.stat().st_size <= 0:
+            raise ClothesModError("SB3U 执行后 .unity3d 不存在或为空")
+
+        emit("info", "步骤 5/6：UnityPy 挂回 CmpClothes，设置 rendCheckVisible，恢复名称并回读校验")
+        _reattach_cmpclothes(bundle, work, mod_name, log, lines)
+        report = _verify_bundle(bundle, mod_name)
+        if (report["texture"]["width"], report["texture"]["height"]) != tex_size:
+            raise ClothesModError(
+                f"导入贴图尺寸不一致：期望 {tex_size[0]}x{tex_size[1]}，"
+                f"实际 {report['texture']['width']}x{report['texture']['height']}"
+            )
+        _verify_text_files(stage, mod_name, int(cfg["mod_type"]))
+        _verify_preview(stage, mod_name)
+        emit("ok", "  回读校验通过：AB/根名称、Armature、B/1 蒙皮网格、AIT cloth mainTex、"
+                   f"rendCheckVisible 均正确（骨骼 {report['renderer']['bones']} 根，贴图 {tex_size[0]}x{tex_size[1]}）")
+        # 中间脚本/暂存组件不进入最终输出目录
+        shutil.rmtree(work, ignore_errors=True)
+
+        emit("info", "步骤 6/6：打包 zipmod（ZIP_STORED 仅存储）")
+        zip_src, zip_names = _build_zipmod(stage, mod_name)
+
+        # 移入最终输出目录（仅当输出目录为空或不存在；此前已校验）
+        if output.exists():
+            if any(output.iterdir()):
+                raise ClothesModError(f"输出目录在生成期间被写入，已中止：{output}")
+            output.rmdir()
+        os.replace(stage, output)
+        stage = None
+        zip_path = output / zip_src.name
+        final_bundle = output / "abdata" / "chara" / f"{mod_name}.unity3d"
+
+        report["bundle"] = str(final_bundle)
+        report["zipmod"] = str(zip_path)
+        report["zip_entries"] = zip_names
+        report["sb3u_script"] = script_text
+        report["template_meta"] = meta
+        report["preview"] = str(output / "abdata" / "chara" / f"{mod_name}.png")
+        result.ok = True
+        result.zipmod_path = str(zip_path)
+        result.bundle_path = str(final_bundle)
+        result.report = report
+        emit("ok", f"完成：{zip_path}")
+        return result
+    except ClothesModError as exc:
+        result.error = str(exc)
+        emit("error", f"失败：{exc}")
+    except Exception as exc:  # noqa: BLE001 - 对界面给出完整可读错误
+        result.error = f"{type(exc).__name__}: {exc}"
+        emit("error", f"失败：{result.error}")
+    finally:
+        gc.collect()
+        if stage is not None and stage.exists():
+            _remove_tree(stage)
+    return result
