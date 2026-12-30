@@ -330,27 +330,49 @@ mobanTool 主程序（普通 Python/PySide6）不能直接 import bpy。因此�
 SB3U 地址设置：工具菜单「SB3U 工具地址设置...」或功能页「设置...」按钮（Sb3uSettingsDialog），
 持久化到 QSettings 的 sb3u_path；未保存时自动在 工具软件/SB3Utility*、SB3Utility* 等位置查找。
 
-输入：mod 名称、输出目录（必须为空或不存在）、预览图、FBX、贴图、服装类型(A1, 240-247)。
+输入：mod 名称、输出目录（必须为空或不存在）、预览图（Blender 模式下可留空）、服装类型(A1, 240-247)；
+衣物来源二选一：直接指定 FBX+贴图，或从 Blender 工程自动提取（.blend + 衣物名称 + Blender 程序）。
 要求：FBX 的 ImportedFrame 首项为 Armature（标准骨架层级），ImportedMesh 仅一个单材质网格；
 SB3U 目录具备 SB3Utility.dll 与 plugins/（选择 SB3UtilityScript.exe）。
+
+Blender 自动提取（blend_extract.py 调度，blender_extract_worker.py 在 Blender 内运行）：
+- 以 blender -b <blend> --factory-startup --python worker.py -- <job.json> 只读打开工程，不保存 .blend。
+- 扫描候选：列出带 Armature 修改器/父级骨架的网格对象（名称、顶点数、骨架、实际使用的材质）；
+  结果填入可编辑的「衣物名称」QComboBox（显示名称与信息，data=对象名；手工输入时直接用文本）。
+- 定位对象：精确名 > 忽略大小写 > 唯一片段；多个匹配报错并列出候选。按 polygon.material_index 统计
+  实际使用的材质槽；只接受恰好 1 个材质，多个材质会在提取阶段报错并列出材质名与面数。
+- 贴图：优先 Principled BSDF Base Color 直连 TEX_IMAGE；否则递归材质/节点组收集 TEX_IMAGE，
+  按节点名/标签/图片名打分（base/diffuse/albedo/color/maintex 加权，toon/normal/bump/mask/rough/metal/
+  spec/occlusion/height/emission/light/shadow 降权）并加尺寸分，MMD 的 mmd_base_tex 会被选中；
+  若 image 原始文件存在直接 shutil.copy2 保留像素，否则 image.copy() 写 PNG。
+  莉音 模板1.blend 的 glove 实际只使用材质 yf.006，提取到 Ucupaint yf Color.png（4096x4096，copied_source）。
+- FBX 导出：仅选中衣物网格与其 Armature，apply_scale_options='FBX_SCALE_NONE'、axis_forward='-Z'、
+  axis_up='Y'、add_leaf_bones=True、bake_anim=False、use_mesh_modifiers=False、use_custom_props=False；
+  SB3U 导入后为 Armature（187 骨 + 57 个 _end + Armature = 245 帧）与 1 个 glove 网格，与正常同款 glove.fbx 一致。
+- 提取结果写入暂存目录 .work/blender/，作为后续 SB3U/UnityPy 流程的 fbx/texture 输入；report["blender_extract"]
+  保存对象、材质、贴图来源、fbx_file/texture_file 等。预览图为空时用提取贴图生成 ≤512px 的 PNG 缩略图。
 
 流程：
 1. 复制 resource/衣服mod模板 到输出目录同级的暂存目录；复用 core.process_task 填写 manifest/CSV，
    把 .unity3d 重命名为 mod 名；删除 abdata/chara 示例 PNG，预览图转 PNG 为 abdata/chara/mod名.png。
-2. UnityPy：设置 AssetBundle.m_Name 与根 GameObject 名称为 mod 名；由于 SB3U 22.3.5 无法解析模板的
+   在 Blender 模式下，先执行上面的提取；预览图留空时自动生成缩略图，然后用提取的 FBX/贴图继续。
+2. UnityPy：把根 GameObject 名称设为 mod 名（AssetBundle 内部 m_Name 保持模板值，如 list/characustom/09.unity3d）；由于 SB3U 22.3.5 无法解析模板的
    CmpClothes（OpenMonoBehaviour 返回 NotLoaded，层级变更后保存抛 InvalidCastException），把该
    MonoBehaviour 原始数据（cmpclothes.raw / cmpclothes.json）暂存到 .work 并从 bundle 中临时摘下。
 3. Python 按模板生成 SB3U 脚本（build_sb3u_script），由 sb3u/runner.ps1 → SB3Utility.ScriptMain 执行：
    OpenUnity3d → OpenVirtualAnimator(componentIndex=1) → ImportFbx → ImportedEditor.Frames[0]
    (Armature) → MergeFrame(destParentId=0) → B/1 的 frameId 在合并前取得 → ReplaceMeshRenderer
    (mesh=ImportedEditor.Meshes[0], frameId=B/1, normals="Replace", bones="Replace")
+   → AlignMeshWithSkinnedMeshRenderer(meshId=meshId)（对齐网格与渲染器，修正 BindPose 尺度/朝向）
    → AddMaterialToEditor(Cabinet.Components[AIT cloth 的索引]) → SetSubMeshMaterial(meshId,0,0)
    → ImportTexture(path=...) → AddTexture → SetMaterialTexture(id=0, index=7, editor=unityEditor0, texIndex=0)
    → SaveUnity3d(keepBackup=False, background=False, clearMainAsset=True, pathIDsMode=-1)。
    sb3u/lib.ps1 负责把工具目录所有托管 DLL 载入当前 AppDomain、创建 ScriptMain、加载 plugins 并补注册
    SB3UtilityPlugins.dll 中未成功注册的 [Plugin] 构造函数/静态方法。
 4. UnityPy：挂回 CmpClothes 到根 GameObject，写 rendCheckVisible = [B/1 的 SkinnedMeshRenderer]，
-   重新写入 AssetBundle/根名称；渲染网格名/材质/贴图均回读校验。
+   并把 rendNormal01 清空为 []；同时把新 MB 与该 bundle 的全部 MonoScript 补进 AssetBundle 的
+   m_PreloadTable，并把主 GameObject 容器条目的 preloadSize 扩到覆盖表尾。AssetBundle 内部 m_Name
+   保持模板值。渲染网格名/材质/贴图均回读校验。
 5. 校验通过后删除 .work，打包 manifest.xml 与 abdata/** 为 {mod名}.zipmod（ZIP_STORED 仅存储，
    校验每个 ZipInfo.compress_type 必须为 0），最后把暂存目录整体移入输出目录。
    输出目录最终仅：abdata/、manifest.xml、{mod名}.zipmod；失败时不改动已有输出（本模块要求输出为空/不存在）。
@@ -360,7 +382,22 @@ SB3U 目录具备 SB3Utility.dll 与 plugins/（选择 SB3UtilityScript.exe）�
   「移除 CmpClothes 组件引用 + 改名」合并为一次 save_typetree，避免组件引用被旧数据写回。
 - CmpClothes 原始数据以 bytes 保存；挂回时用 ObjectReader.__new__ 构造带 data 的组件对象，
   类型沿用模板 SerializedFile.types 中 class_id=114、script_id 匹配的那一项；新 path_id = 当前最大值+1。
+- 关键修复（2026-12-30）：SB3U 在摘掉 CmpClothes 后保存时会把它和 MonoScript 从 AssetBundle 的
+  m_PreloadTable 中移除；UnityPy 只把 MB 对象插回 sf.objects 并不够——Unity 加载 prefab 时该组件与
+  脚本不在预加载集合中，会报 "The referenced script (Unknown) on this Behaviour is missing!" 与
+  "The file 'none' is corrupted!"，CmpClothes 完全不生效、换装后什么都看不到。
+  修复：挂回后追加 MB 与 script_types 中全部 MonoScript 的 pathID 到 m_PreloadTable，并将容器中
+  指向根 GameObject 的条目 preloadSize 扩展为覆盖到表尾；回读校验强制检查。
+- 贴图资源名必须与主 GameObject 不同（改用 {mod名}_tex）：若同名，AssetBundle m_Container 中出现
+  两个同名条目（Texture2D 与 GameObject），LoadAsset 可能取到贴图，造成服装不显示。
 - SB3U 保存后先卸载/重新加载 UnityPy（gc.collect），再写 rendCheckVisible 并最终保存；读回验证
   GameObject/Transform 层级、SkinnedMeshRenderer、Mesh、Material、Texture2D、CmpClothes 数量与引用。
-- 模板的 rendNormal01/02/03 等其它字段保持原值（按需求只替换 rendCheckVisible）。
+- rendNormal01/02/03：正常 mod 中为空数组；模板里的 rendNormal01=[空引用×3] 会让 CmpClothes
+  遍历到 null 渲染器，故挂回时清空 rendNormal01（rendNormal02/03 模板已是空）。其它字段保持模板原值。
+- 关键修复（2026-12-30 第二轮）：SB3U 仅在 ReplaceMeshRenderer 后不执行对齐时，BindPose 与层级
+  尺度不一致——正常版每条 bindpose 约 0.1 且无旋转，未对齐版为 10 且带 90° 旋转，蒙皮顶点会被
+  放大/旋转到画面外，换装后什么都看不到。生成脚本必须在 ReplaceMeshRenderer 之后调用
+  AlignMeshWithSkinnedMeshRenderer(meshId=meshId)；实测该步后 45/45 条 BindPose 与正常版逐元素一致。
+- 正常显示的同款 mod 的 AssetBundle 内部 m_Name 仍是模板值 list/characustom/09.unity3d；mod 名由
+  .unity3d 文件名、根 prefab 名、CSV 与容器主条目承担，工具据此保持模板 m_Name。
 - 测试：tests/test_clothes_mod.py（单元测试 + 本机 SB3U + 样本 FBX 端到端；缺环境自动跳过）。

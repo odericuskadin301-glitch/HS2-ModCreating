@@ -4,14 +4,19 @@
 1. 复制 ``resource/衣服mod模板`` 到输出目录（先在输出目录同级的暂存目录中完成，成功后整体移入）。
 2. 复用 ``core.process_task`` 填写 manifest.xml / CSV，并把模板 .unity3d 重命名为 mod 名。
 3. 清理示例 PNG，把用户预览图转为 PNG 写入 ``abdata/chara/{mod名}.png``。
-4. UnityPy：设置 AssetBundle（及根 GameObject）名称为 mod 名；为了绕过 SB3U 22.3.5
-   对模板 ``CmpClothes`` 脚本解析失败的问题，临时把该 MonoBehaviour 的原始数据保存到工作
-   目录并从包中摘下。
+   若任务提供 ``blend_file`` + ``garment_name``：由 blend_extract 启动 Blender 后台
+   （blender_extract_worker.py）按衣物对象名导出 FBX 与基础颜色贴图，预览图留空时用提取贴图生成缩略图。
+4. UnityPy：把根 GameObject（prefab）名称设为 mod 名（AssetBundle 内部 m_Name 保持模板值，
+   与正常显示的同款 mod 一致）；为了绕过 SB3U 22.3.5 对模板 ``CmpClothes`` 脚本解析失败的
+   问题，临时把该 MonoBehaviour 的原始数据保存到工作目录并从包中摘下。
 5. 生成 SB3U 脚本并由 ``sb3u/runner.ps1``（驱动 SB3Utility.ScriptMain）执行：
-   ImportFbx → MergeFrame(Armature 根) → ReplaceMeshRenderer(B/1) → 绑定模板的
-   ``AIT cloth`` 材质 → ImportTexture 并设置材质 mainTex(index=7) → SaveUnity3d。
+   ImportFbx → MergeFrame(Armature 根) → ReplaceMeshRenderer(B/1) →
+   AlignMeshWithSkinnedMeshRenderer（修正 BindPose 尺度/朝向，否则蒙皮后不可见）→
+   绑定模板的 ``AIT cloth`` 材质 → ImportTexture 并设置材质 mainTex(index=7) → SaveUnity3d。
 6. UnityPy：把保存的 CmpClothes 原始数据挂回根 GameObject，把 ``rendCheckVisible``
-   设为 B/1 下新建的 SkinnedMeshRenderer；重新写入 AssetBundle 名称与根名称，回读校验。
+   设为 B/1 下新建的 SkinnedMeshRenderer，清空 ``rendNormal01``（正常 mod 均为空数组，
+   模板里的空引用占位会干扰游戏逻辑）；把新 MB 与全部 MonoScript 补进 AssetBundle 的
+   ``m_PreloadTable`` 并扩展主 GameObject 容器的预加载范围，回读校验。
 7. 将 ``abdata`` 与 ``manifest.xml`` 以 ZIP_STORED（仅存储）打包为 ``{mod名}.zipmod``。
 
 所有 UnityPy 操作均在独立作用域读取→释放→写盘，避免 Windows 文件句柄占用。
@@ -35,6 +40,8 @@ from pathlib import Path
 from typing import Any, Callable
 from xml.etree import ElementTree
 
+import blend_extract
+import blender_skin
 import core
 
 LogFn = Callable[[str, str], None]
@@ -71,6 +78,10 @@ class ClothesModTask:
     texture_file: str = ""
     sb3u_exe: str = ""
     mod_type: int = DEFAULT_MOD_TYPE
+    # 可选：从 Blender 工程自动提取（blend_file 非空时启用；fbx_file/texture_file 由提取结果提供）
+    blend_file: str = ""
+    garment_name: str = ""
+    blender_exe: str = ""
 
 
 @dataclass
@@ -176,12 +187,7 @@ def validate_clothes_task(task: ClothesModTask) -> dict[str, Any]:
     if not tmpl.is_dir():
         raise ClothesModError(f"找不到衣物 mod 模板：{tmpl}")
 
-    preview = _resolve_file(task.preview_image, "预览图")
-    fbx = _resolve_file(task.fbx_file, "FBX 文件")
-    texture = _resolve_file(task.texture_file, "贴图文件")
     sb3u = _resolve_file(task.sb3u_exe, "SB3U 工具")
-    if fbx.suffix.lower() != ".fbx":
-        raise ClothesModError(f"FBX 文件扩展名应为 .fbx：{fbx}")
     base = sb3u.parent
     if not (base / "SB3Utility.dll").is_file() or not (base / "plugins" / "UnityPlugin.dll").is_file():
         raise ClothesModError(
@@ -198,12 +204,45 @@ def validate_clothes_task(task: ClothesModTask) -> dict[str, Any]:
         raise ClothesModError("服装类型必须为 240-247")
 
     Image = _require_pillow()
-    for label, path in (("预览图", preview), ("贴图", texture)):
+    blend_text = (task.blend_file or "").strip().strip('"')
+    blend_path: Path | None = None
+    blender_path: Path | None = None
+    garment = ""
+    preview: Path | None = None
+    fbx: Path | None = None
+    texture: Path | None = None
+
+    if blend_text:
+        garment = (task.garment_name or "").strip()
+        if not garment:
+            raise ClothesModError(
+                "使用 Blender 工程自动提取时请填写衣物名称（.blend 中的网格对象名，例如 glove）"
+            )
         try:
-            with Image.open(path) as im:
-                im.verify()
-        except Exception as exc:
-            raise ClothesModError(f"{label}不是可读取的图片：{path}（{exc}）") from exc
+            blender_path = blend_extract.resolve_blender_exe(task.blender_exe or blender_skin.find_default_blender())
+            blend_path = blend_extract.resolve_blend_file(blend_text)
+        except blend_extract.BlendExtractError as exc:
+            raise ClothesModError(str(exc)) from exc
+        # Blender 模式下预览图可选：留空则提取后用贴图自动生成缩略图
+        if (task.preview_image or "").strip():
+            preview = _resolve_file(task.preview_image, "预览图")
+            try:
+                with Image.open(preview) as im:
+                    im.verify()
+            except Exception as exc:
+                raise ClothesModError(f"预览图不是可读取的图片：{preview}（{exc}）") from exc
+    else:
+        preview = _resolve_file(task.preview_image, "预览图")
+        fbx = _resolve_file(task.fbx_file, "FBX 文件")
+        texture = _resolve_file(task.texture_file, "贴图文件")
+        if fbx.suffix.lower() != ".fbx":
+            raise ClothesModError(f"FBX 文件扩展名应为 .fbx：{fbx}")
+        for label, path in (("预览图", preview), ("贴图", texture)):
+            try:
+                with Image.open(path) as im:
+                    im.verify()
+            except Exception as exc:
+                raise ClothesModError(f"{label}不是可读取的图片：{path}（{exc}）") from exc
     return {
         "mod_name": mod_name,
         "output": output,
@@ -213,6 +252,9 @@ def validate_clothes_task(task: ClothesModTask) -> dict[str, Any]:
         "sb3u_exe": sb3u,
         "mod_type": mod_type,
         "template": tmpl,
+        "blend": blend_path,
+        "blender_exe": blender_path,
+        "garment": garment,
     }
 
 
@@ -235,6 +277,20 @@ def _save_image_as_png(src: Path, dst: Path) -> tuple[int, int]:
             return rgba.size
     except Exception as exc:
         raise ClothesModError(f"转换图片失败：{src}（{exc}）") from exc
+
+
+def _save_texture_preview(src: Path, dst: Path, max_side: int = 512) -> None:
+    """Blender 模式未提供预览图时，用提取的贴图生成缩略图作为 mod 预览。"""
+    Image = _require_pillow()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with Image.open(src) as im:
+            im.load()
+            thumb = im.convert("RGBA")
+            thumb.thumbnail((max_side, max_side), Image.LANCZOS)
+            thumb.save(dst, format="PNG")
+    except Exception as exc:
+        raise ClothesModError(f"自动生成预览图失败：{src}（{exc}）") from exc
 
 
 def _serialized_file(env):
@@ -422,9 +478,6 @@ def _prepare_for_sb3u(bundle: Path, mod_name: str, work_dir: Path) -> dict[str, 
     ab_objs = [o for o in sf.objects.values() if o.class_id == CLASS_ASSETBUNDLE]
     if len(ab_objs) != 1:
         raise ClothesModError(f"bundle 中应有且仅有 1 个 AssetBundle 对象，实际 {len(ab_objs)} 个")
-    ab_tt = ab_objs[0].read_typetree()
-    ab_tt["m_Name"] = mod_name
-    ab_objs[0].save_typetree(ab_tt)
     root_tt = root_go.read_typetree()
     root_tt["m_Component"] = [
         c for c in (root_tt.get("m_Component", []) or [])
@@ -472,6 +525,8 @@ def build_sb3u_script(
         "unityEditor0.EndTransfer()",
         "// single mesh -> B/1, bound to bones with the same names under the imported Armature",
         "meshId = animatorEditor0.ReplaceMeshRenderer(mesh=imported0.Meshes[0], frameId=frameId, merge=True, normals=\"Replace\", bones=\"Replace\", targetFullMesh=False)",
+        "// 对齐蒙皮网格与 SkinnedMeshRenderer（修正 FBX 导入后的 BindPose 尺度/朝向，否则换装后不可见）",
+        "animatorEditor0.AlignMeshWithSkinnedMeshRenderer(meshId=meshId)",
         "// template material 'AIT cloth' (Cabinet.Components is sorted by pathID)",
         f"animatorEditor0.AddMaterialToEditor(unityEditor0.Parser.Cabinet.Components[{int(material_component_index)}])",
         "animatorEditor0.SetSubMeshMaterial(meshId=meshId, subMeshId=0, material=0)",
@@ -670,7 +725,37 @@ def _reattach_cmpclothes(bundle: Path, work_dir: Path, mod_name: str,
         raise ClothesModError(f"bundle 中应有且仅有 1 个 AssetBundle 对象，实际 {len(ab_pids)} 个")
     ab = sf.objects[ab_pids[0]]
     ab_tt = ab.read_typetree()
-    ab_tt["m_Name"] = mod_name
+    # 挂回 MB 后必须同步更新 AssetBundle 的预加载表：SB3U 在摘掉 CmpClothes 后保存时
+    # 已把它和 MonoScript 从 m_PreloadTable 中移除。若不补回，Unity 加载 prefab 时
+    # 读不到该组件与脚本（日志：referenced script (Unknown) is missing，衣物不显示）。
+    pre_objs = list(ab_tt.get("m_PreloadTable", []) or [])
+    pre_pids = [int((x or {}).get("m_PathID", 0) or 0) for x in pre_objs]
+    need_preload = [int(new_pid)]
+    for st in (getattr(sf, "script_types", None) or []):
+        if int(getattr(st, "local_serialized_file_index", 0) or 0) != 0:
+            continue
+        sid = int(getattr(st, "local_identifier_in_file", 0) or 0)
+        if sid in sf.objects and sid not in need_preload:
+            need_preload.append(sid)
+    for pid in need_preload:
+        if pid not in pre_pids:
+            pre_objs.append({"m_FileID": 0, "m_PathID": pid})
+            pre_pids.append(pid)
+    ab_tt["m_PreloadTable"] = pre_objs
+    # 主 GameObject 的容器 preload 范围需覆盖新追加到表尾的 MB / MonoScript
+    new_container = []
+    for pair in (ab_tt.get("m_Container", []) or []):
+        key, val = pair[0], pair[1]
+        ap = int(((val or {}).get("asset") or {}).get("m_PathID", 0) or 0)
+        if ap == root_go_pid:
+            idx = int((val or {}).get("preloadIndex", 0) or 0)
+            cover = len(pre_objs) - idx
+            if cover > int((val or {}).get("preloadSize", 0) or 0):
+                val["preloadSize"] = cover
+        new_container.append([key, val])
+    ab_tt["m_Container"] = new_container
+    # AssetBundle 内部 m_Name 保持模板原值（正常显示的同款 mod 也是模板值，例如
+    # "list/characustom/09.unity3d"）；mod 名由 .unity3d 文件名、根 prefab 与 CSV 承担。
     ab.save_typetree(ab_tt)
 
     data = _save_env_bytes(env)
@@ -685,6 +770,9 @@ def _reattach_cmpclothes(bundle: Path, work_dir: Path, mod_name: str,
     if mb_obj is None or mb_tt is None:
         raise ClothesModError("挂回后未能找到 CmpClothes 组件")
     mb_tt["rendCheckVisible"] = [{"m_FileID": 0, "m_PathID": int(renderer.path_id)}]
+    # 正常显示的 mod 中 rendNormal01 为空数组；模板里的 [空引用,空引用,空引用] 会让 CmpClothes
+    # 遍历时碰到 null 渲染器，导致换装后不显示，故这里清空。
+    mb_tt["rendNormal01"] = []
     mb_tt["m_GameObject"] = {"m_FileID": 0, "m_PathID": root_go_pid}
     mb_obj.save_typetree(mb_tt)
     data = _save_env_bytes(env)
@@ -711,7 +799,8 @@ def _verify_bundle(bundle: Path, mod_name: str) -> dict[str, Any]:
         ab_objs = [o for o in sf.objects.values() if o.class_id == CLASS_ASSETBUNDLE]
         if len(ab_objs) != 1:
             raise ClothesModError("AssetBundle 对象数量异常")
-        ab_name = str(ab_objs[0].read_typetree().get("m_Name", ""))
+        ab_tt = ab_objs[0].read_typetree()
+        ab_name = str(ab_tt.get("m_Name", ""))
 
         h = _hierarchy(sf)
         root_candidates = [pid for pid in h["go_transform"] if h["go_names"].get(pid) == mod_name]
@@ -771,8 +860,9 @@ def _verify_bundle(bundle: Path, mod_name: str) -> dict[str, Any]:
         tex_name = str(ttt.get("m_Name", "") or "")
         tex_w = int(ttt.get("m_Width", 0) or 0)
         tex_h = int(ttt.get("m_Height", 0) or 0)
-        if tex_name != mod_name:
-            raise ClothesModError(f"导入贴图名称应为 {mod_name}，实际为 {tex_name}")
+        expected_tex_name = f"{mod_name}_tex"
+        if tex_name != expected_tex_name:
+            raise ClothesModError(f"导入贴图名称应为 {expected_tex_name}，实际为 {tex_name}")
         if tex_w <= 0 or tex_h <= 0:
             raise ClothesModError("导入贴图尺寸无效")
 
@@ -792,13 +882,51 @@ def _verify_bundle(bundle: Path, mod_name: str) -> dict[str, Any]:
             raise ClothesModError(f"rendCheckVisible 未指向 B/1 的 Renderer：{rcv_pids}")
         if (mb_tt.get("m_GameObject") or {}).get("m_PathID", 0) != root_go_pid:
             raise ClothesModError("CmpClothes 未挂在根 GameObject 上")
+        if mb_tt.get("rendNormal01"):
+            raise ClothesModError("rendNormal01 应为空数组（空引用占位会导致服装不显示）")
+        bindposes = mtt.get("m_BindPose", []) or []
+        if not bindposes or len(bindposes) != len(bones):
+            raise ClothesModError(f"BindPose 数量异常：{len(bindposes)}（骨骼 {len(bones)}）")
+
+        # AssetBundle 预加载表与容器校验：MB / MonoScript 必须在主 GameObject 的预加载范围内，
+        # 且容器不能出现同名条目（否则 LoadAsset 可能取到贴图而非 prefab）。
+        pre_pids = [int((x or {}).get("m_PathID", 0) or 0)
+                    for x in (ab_tt.get("m_PreloadTable", []) or [])]
+        if int(mb_obj.path_id) not in pre_pids:
+            raise ClothesModError("AssetBundle 预加载表未包含 CmpClothes：游戏会报脚本缺失且衣物不显示")
+        mb_pre_index = pre_pids.index(int(mb_obj.path_id))
+        container = [(p[0], p[1]) for p in (ab_tt.get("m_Container", []) or [])]
+        container_keys = [str(k) for k, _v in container]
+        if len(container_keys) != len(set(container_keys)):
+            dups = sorted({k for k in container_keys if container_keys.count(k) > 1})
+            raise ClothesModError(f"AssetBundle 容器存在同名条目（会与主 prefab 冲突）：{dups}")
+        main_entries = [v for _k, v in container
+                        if int(((v or {}).get("asset") or {}).get("m_PathID", 0) or 0) == root_go_pid]
+        if not main_entries:
+            raise ClothesModError("AssetBundle 容器未引用根 GameObject")
+        if not any(
+            int(v.get("preloadIndex", 0) or 0) <= mb_pre_index
+            < int(v.get("preloadIndex", 0) or 0) + int(v.get("preloadSize", 0) or 0)
+            for v in main_entries
+        ):
+            raise ClothesModError("AssetBundle 根对象的预加载范围未覆盖 CmpClothes")
+        script_pids = []
+        for st in (getattr(sf, "script_types", None) or []):
+            if int(getattr(st, "local_serialized_file_index", 0) or 0) != 0:
+                continue
+            pid = int(getattr(st, "local_identifier_in_file", 0) or 0)
+            if pid in sf.objects:
+                script_pids.append(pid)
+        missing_scripts = [pid for pid in script_pids if pid not in pre_pids]
+        if missing_scripts:
+            raise ClothesModError(f"AssetBundle 预加载表缺少 MonoScript（脚本缺失）：{missing_scripts}")
 
         if counts.get("SkinnedMeshRenderer", 0) != 1 or counts.get("Mesh", 0) != 1:
             raise ClothesModError(f"网格/Renderer 数量异常：{counts}")
         if counts.get("Material", 0) != 1 or counts.get("Texture2D", 0) != 1:
             raise ClothesModError(f"材质/贴图数量异常：{counts}")
-        if ab_name != mod_name:
-            raise ClothesModError(f"AssetBundle 名称应为 {mod_name}，实际为 {ab_name}")
+        if not ab_name:
+            raise ClothesModError("AssetBundle 的 m_Name 为空")
         if root_name != mod_name:
             raise ClothesModError(f"根 GameObject 名称应为 {mod_name}，实际为 {root_name}")
 
@@ -826,6 +954,10 @@ def _verify_bundle(bundle: Path, mod_name: str) -> dict[str, Any]:
                            "rendNormal01": [(r or {}).get("m_PathID", 0)
                                             for r in (mb_tt.get("rendNormal01", []) or [])]},
             "counts": counts,
+            "container_keys": container_keys,
+            "preload_count": len(pre_pids),
+            "preload_has_cmpclothes": True,
+            "preload_has_scripts": True,
         }
     finally:
         del env
@@ -915,24 +1047,50 @@ def generate_clothes_mod(task: ClothesModTask, log: LogFn | None = None) -> Clot
         if not bundle.is_file():
             raise ClothesModError(f"填写模板后找不到 .unity3d：{bundle}")
 
-        # 预览图：删除示例 PNG，把用户预览图转 PNG 并以 mod 名写入
+        # 删除示例 PNG；预览图在提取/确定贴图源之后再写入
         chara_dir = stage / "abdata" / "chara"
         for stale in chara_dir.glob("*.png"):
             stale.unlink()
         preview_dst = chara_dir / f"{mod_name}.png"
-        _save_image_as_png(cfg["preview"], preview_dst)
 
         work = stage / ".work"
         work.mkdir(parents=True, exist_ok=True)
-        tex_png = work / f"{mod_name}.png"
-        tex_size = _save_image_as_png(cfg["texture"], tex_png)
+        blend_report: dict[str, Any] | None = None
+        if cfg.get("blend") is not None:
+            emit("info", "步骤 2.5/6：Blender 后台从 .blend 提取衣物 FBX 与基础颜色贴图")
+            emit("info", f"  Blender 工程：{cfg['blend']}；衣物名称：{cfg['garment']}")
+            try:
+                blend_report = blend_extract.extract_garment_fbx_texture(
+                    str(cfg["blender_exe"]), str(cfg["blend"]), cfg["garment"],
+                    work / "blender", log=log, lines=lines,
+                )
+            except blend_extract.BlendExtractError as exc:
+                raise ClothesModError(f"Blender 提取失败：{exc}") from exc
+            fbx_path = Path(blend_report["fbx_file"])
+            texture_input = Path(blend_report["texture_file"])
+            emit("info", f"  使用提取的 FBX：{fbx_path.name}（{fbx_path.stat().st_size} 字节）；"
+                         f"贴图：{texture_input.name}（来源：{blend_report.get('texture_method')}）")
+        else:
+            fbx_path = cfg["fbx"]
+            texture_input = cfg["texture"]
 
-        emit("info", "步骤 3/6：UnityPy 设置 AssetBundle 名称并暂存 CmpClothes（SB3U 无法解析该模板脚本）")
+        # 预览图：用户提供则转换；Blender 模式下留空则用提取的贴图生成缩略预览
+        if cfg.get("preview") is not None:
+            _save_image_as_png(cfg["preview"], preview_dst)
+        else:
+            _save_texture_preview(texture_input, preview_dst, max_side=512)
+
+        # 贴图资源名不能与主 GameObject 同名，否则 AssetBundle 容器会出现同名条目
+        tex_png = work / f"{mod_name}_tex.png"
+        tex_size = _save_image_as_png(texture_input, tex_png)
+
+        emit("info", "步骤 3/6：UnityPy 暂存 CmpClothes 供 SB3U 导入（SB3U 无法解析该模板脚本）")
         meta = _prepare_for_sb3u(bundle, mod_name, work)
-        emit("info", f"  AssetBundle 名称 -> {mod_name}；AIT cloth 在 SB3U 组件表中的索引 = {meta['material_component_index']}")
+        emit("info", f"  根 GameObject 名称 -> {mod_name}；AssetBundle 内部名保持模板值；"
+                     f"AIT cloth 在 SB3U 组件表中的索引 = {meta['material_component_index']}")
 
         emit("info", "步骤 4/6：生成并执行 SB3U 脚本（Armature 骨骼、单网格 -> B/1/、AIT cloth 材质与 mainTex）")
-        script_text = build_sb3u_script(bundle, cfg["fbx"], tex_png, int(meta["material_component_index"]))
+        script_text = build_sb3u_script(bundle, fbx_path, tex_png, int(meta["material_component_index"]))
         script_path = work / "sb3u_script.txt"
         script_path.write_text(script_text, encoding="utf-8-sig")
         emit("info", "生成的 SB3U 脚本：\n" + script_text.rstrip())
@@ -973,6 +1131,9 @@ def generate_clothes_mod(task: ClothesModTask, log: LogFn | None = None) -> Clot
         report["zip_entries"] = zip_names
         report["sb3u_script"] = script_text
         report["template_meta"] = meta
+        report["fbx_input"] = str(fbx_path)
+        if blend_report is not None:
+            report["blender_extract"] = blend_report
         report["preview"] = str(output / "abdata" / "chara" / f"{mod_name}.png")
         result.ok = True
         result.zipmod_path = str(zip_path)

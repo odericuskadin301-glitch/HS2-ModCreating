@@ -20,11 +20,14 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 import app_settings
+import blend_extract
+import blender_skin
 import clothes_mod
 import core
 from style import append_log
@@ -144,6 +147,7 @@ class ClothesModPage(QWidget):
             "一键生成无额外骨骼、单材质的衣物 mod：复制「衣服mod模板」并填写 manifest/CSV → 写入预览图 → "
             "UnityPy + SB3U 导入 FBX 的 Armature 骨骼与单个网格到 B/1/ → 替换 AIT cloth 的 mainTex → "
             "设置 CmpClothes.rendCheckVisible → 校验并打包为仅存储的 .zipmod。"
+            "也可以选择「从 Blender 工程自动提取」：输入 .blend 与衣物名称，由 Blender 后台导出该衣物的 FBX 与贴图后继续同一流程。"
         )
         intro.setWordWrap(True)
         intro.setStyleSheet("color: #53657d;")
@@ -161,17 +165,68 @@ class ClothesModPage(QWidget):
         self.output_edit.setPlaceholderText("选择一个空目录；成功后包含 abdata、manifest.xml 与 mod名.zipmod")
         form.addRow("输出目录：", self._path_row(self.output_edit, "浏览...", self.browse_output))
 
-        self.preview_edit = QLineEdit()
-        self.preview_edit.setPlaceholderText("预览图（PNG/JPG 等，自动转为 PNG）→ 输出目录/abdata/chara/mod名.png")
-        form.addRow("预览图：", self._path_row(self.preview_edit, "浏览...", self.browse_preview))
+        self.source_combo = QComboBox()
+        self.source_combo.addItem("直接指定 FBX 与贴图", "direct")
+        self.source_combo.addItem("从 Blender 工程自动提取（.blend + 衣物名称）", "blend")
+        self.source_combo.currentIndexChanged.connect(self._on_source_changed)
+        form.addRow("来源方式：", self.source_combo)
 
+        # ---------------- 直接指定 FBX / 贴图 ----------------
+        self.direct_page = QWidget()
+        direct_form = QFormLayout(self.direct_page)
+        direct_form.setContentsMargins(0, 0, 0, 0)
+        direct_form.setSpacing(8)
         self.fbx_edit = QLineEdit()
         self.fbx_edit.setPlaceholderText("FBX 文件（ImportedFrame 首项须为 Armature；ImportedMesh 仅 1 个网格/单材质）")
-        form.addRow("FBX 文件：", self._path_row(self.fbx_edit, "浏览...", self.browse_fbx))
-
+        direct_form.addRow("FBX 文件：", self._path_row(self.fbx_edit, "浏览...", self.browse_fbx))
         self.texture_edit = QLineEdit()
         self.texture_edit.setPlaceholderText("贴图（PNG/JPG 等，写入 AIT cloth 材质的 mainTex）")
-        form.addRow("贴图：", self._path_row(self.texture_edit, "浏览...", self.browse_texture))
+        direct_form.addRow("贴图：", self._path_row(self.texture_edit, "浏览...", self.browse_texture))
+
+        # ---------------- Blender 工程自动提取 ----------------
+        self.blend_page = QWidget()
+        blend_form = QFormLayout(self.blend_page)
+        blend_form.setContentsMargins(0, 0, 0, 0)
+        blend_form.setSpacing(8)
+        self.blend_edit = QLineEdit()
+        self.blend_edit.setPlaceholderText("选择 .blend 工程（只读打开，不保存原工程）")
+        blend_form.addRow("Blender 工程：", self._path_row(self.blend_edit, "浏览...", self.browse_blend))
+
+        garment_row = QWidget()
+        garment_layout = QHBoxLayout(garment_row)
+        garment_layout.setContentsMargins(0, 0, 0, 0)
+        self.garment_combo = QComboBox()
+        self.garment_combo.setEditable(True)
+        self.garment_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.garment_combo.setMinimumContentsLength(24)
+        self.garment_combo.lineEdit().setPlaceholderText("衣物网格对象名，如 glove（也可写唯一片段）")
+        self.garment_combo.setToolTip("对应 .blend 中的网格对象名；可点「扫描候选」列出并选择，也可手工输入。")
+        garment_layout.addWidget(self.garment_combo, 1)
+        self.scan_btn = QPushButton("扫描候选")
+        self.scan_btn.clicked.connect(self.scan_garments)
+        garment_layout.addWidget(self.scan_btn)
+        blend_form.addRow("衣物名称：", garment_row)
+
+        self.blender_edit = QLineEdit(blender_skin.find_default_blender())
+        self.blender_edit.setPlaceholderText("blender.exe（用于后台读取 .blend 并导出 FBX/贴图）")
+        blend_form.addRow("Blender 程序：", self._path_row(self.blender_edit, "浏览...", self.browse_blender))
+        blend_tip = QLabel(
+            "按衣物名称找到网格对象 → 仅使用 1 个材质槽 → 导出该网格 + 其 Armature 的 FBX，"
+            "并复制该材质的基础颜色贴图（如 MMD Base Tex / Principled Base Color 贴图）；原 .blend 只读打开。"
+        )
+        blend_tip.setObjectName("hintText")
+        blend_tip.setWordWrap(True)
+        blend_tip.setStyleSheet("color: #6c7c93;")
+        blend_form.addRow(blend_tip)
+
+        self.source_stack = QStackedWidget()
+        self.source_stack.addWidget(self.direct_page)
+        self.source_stack.addWidget(self.blend_page)
+        form.addRow("衣物来源：", self.source_stack)
+
+        self.preview_edit = QLineEdit()
+        self.preview_edit.setPlaceholderText("预览图（PNG/JPG 等，自动转为 PNG）→ 输出目录/abdata/chara/mod名.png；Blender 模式留空则自动用提取贴图生成缩略图")
+        form.addRow("预览图：", self._path_row(self.preview_edit, "浏览...", self.browse_preview))
 
         self.type_combo = QComboBox()
         for code, label in core.CLOTHES_TYPES.items():
@@ -196,6 +251,8 @@ class ClothesModPage(QWidget):
         tip = QLabel(
             "说明：输出目录需为空；生成过程先在输出目录同级的暂存目录完成，全部校验通过后才整体移入并生成 "
             "mod名.zipmod（zip 仅包含 manifest.xml 与 abdata/，ZIP_STORED 仅存储）。"
+            "从 Blender 工程模式：按衣物名称自动提取 FBX 与贴图（衣物对象须只使用 1 个材质槽，否则会提示），"
+            "预览图留空时自动用提取的贴图生成缩略图。"
             "SB3U 工具地址可在上方「设置...」或菜单中修改并记住；模板仅在复制件上修改，原模板保持不变。"
         )
         tip.setObjectName("hintText")
@@ -225,6 +282,7 @@ class ClothesModPage(QWidget):
         self.log_view.setStyleSheet("QPlainTextEdit { font-family: Consolas, 'Microsoft YaHei UI'; }")
         log_layout.addWidget(self.log_view)
         root.addWidget(log_box, 1)
+        self._on_source_changed()
 
     # ------------------------------------------------------------- browsing
     def browse_output(self) -> None:
@@ -247,6 +305,70 @@ class ClothesModPage(QWidget):
 
     def browse_texture(self) -> None:
         self._browse_file(self.texture_edit, "选择贴图", "图片 (*.png *.jpg *.jpeg *.webp *.bmp *.tga);;所有文件 (*)")
+
+    def browse_blend(self) -> None:
+        self._browse_file(self.blend_edit, "选择 Blender 工程", "Blender 工程 (*.blend);;所有文件 (*)")
+
+    def browse_blender(self) -> None:
+        self._browse_file(self.blender_edit, "选择 blender.exe", "Blender (blender.exe);;可执行文件 (*.exe);;所有文件 (*)")
+
+    def _on_source_changed(self, *_args) -> None:
+        if hasattr(self, "source_stack"):
+            self.source_stack.setCurrentIndex(0 if self.source_combo.currentData() == "direct" else 1)
+
+    def selected_garment_name(self) -> str:
+        """可编辑下拉框：选中候选时取对象名（data），手工输入时取输入文本。"""
+        idx = self.garment_combo.currentIndex()
+        text = self.garment_combo.currentText().strip()
+        if idx >= 0 and text == self.garment_combo.itemText(idx):
+            data = self.garment_combo.itemData(idx)
+            if data:
+                return str(data)
+        return text
+
+    def scan_garments(self) -> None:
+        blend = self.blend_edit.text().strip()
+        if not blend:
+            QMessageBox.information(self, "提示", "请先选择 .blend 工程。")
+            return
+        current = self.selected_garment_name()
+        self.scan_btn.setEnabled(False)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            report = blend_extract.scan_garments(
+                blend, self.blender_edit.text().strip(), log=self.append_log
+            )
+        except blend_extract.BlendExtractError as exc:
+            self.append_log("error", f"扫描失败：{exc}")
+            QMessageBox.critical(self, "扫描失败", str(exc))
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+            self.scan_btn.setEnabled(True)
+        candidates = report.get("candidates") or []
+        self.garment_combo.blockSignals(True)
+        self.garment_combo.clear()
+        for cand in candidates:
+            mats = "、".join(cand.get("materials_used") or []) or "无材质"
+            label = (
+                f"{cand['name']}  [{cand.get('armature')} · {cand.get('vertices')} 顶点 · {mats}]"
+            )
+            self.garment_combo.addItem(label, cand["name"])
+            idx = self.garment_combo.count() - 1
+            tip = (
+                f"{cand['name']}：{cand.get('vertices')} 顶点 / {cand.get('polygons')} 面；"
+                f"骨架 {cand.get('armature')}（{cand.get('armature_bones')} 骨）；"
+                f"实际使用材质 {mats}（共 {len(cand.get('materials_used') or [])} 个）"
+            )
+            self.garment_combo.setItemData(idx, tip, Qt.ToolTipRole)
+        self.garment_combo.setCurrentIndex(-1)
+        self.garment_combo.setEditText(current)
+        if not current and candidates:
+            self.garment_combo.setCurrentIndex(0)
+        self.garment_combo.blockSignals(False)
+        self.append_log(
+            "ok", f"扫描到 {len(candidates)} 个带骨架的网格对象，可在「衣物名称」下拉选择或手工输入。"
+        )
 
     # -------------------------------------------------------------- settings
     def current_sb3u_path(self) -> str:
@@ -275,14 +397,19 @@ class ClothesModPage(QWidget):
     # -------------------------------------------------------------------- run
     def _build_task(self) -> clothes_mod.ClothesModTask | None:
         sb3u = self.current_sb3u_path()
+        mode = self.source_combo.currentData()
+        blend_mode = mode == "blend"
         task = clothes_mod.ClothesModTask(
             mod_name=self.name_edit.text().strip(),
             output_dir=self.output_edit.text().strip(),
             preview_image=self.preview_edit.text().strip(),
-            fbx_file=self.fbx_edit.text().strip(),
-            texture_file=self.texture_edit.text().strip(),
+            fbx_file="" if blend_mode else self.fbx_edit.text().strip(),
+            texture_file="" if blend_mode else self.texture_edit.text().strip(),
             sb3u_exe=sb3u,
             mod_type=int(self.type_combo.currentData()),
+            blend_file=self.blend_edit.text().strip() if blend_mode else "",
+            garment_name=self.selected_garment_name() if blend_mode else "",
+            blender_exe=self.blender_edit.text().strip() if blend_mode else "",
         )
         try:
             if not sb3u:
@@ -298,6 +425,10 @@ class ClothesModPage(QWidget):
     def reset_form(self) -> None:
         for edit in (self.name_edit, self.output_edit, self.preview_edit, self.fbx_edit, self.texture_edit):
             edit.clear()
+        self.blend_edit.clear()
+        self.garment_combo.clear()
+        self.garment_combo.setEditText("")
+        self.source_combo.setCurrentIndex(0)
         self.type_combo.setCurrentIndex(self.type_combo.findData(clothes_mod.DEFAULT_MOD_TYPE))
 
     def append_log(self, level: str, message: str) -> None:
@@ -323,11 +454,19 @@ class ClothesModPage(QWidget):
             renderer = report.get("renderer", {})
             mesh = report.get("mesh", {})
             tex = report.get("texture", {})
+            be = report.get("blender_extract") or {}
+            extract_line = ""
+            if be:
+                extract_line = (
+                    f"Blender 提取：{be.get('object')}（材质 {be.get('material')}，"
+                    f"贴图 {be.get('texture_name')}，{be.get('texture_method')}）\n"
+                )
             QMessageBox.information(
                 self, "生成完成",
                 f"衣物 mod 已生成并通过回读校验。\n\n"
                 f"zipmod：{result.zipmod_path}\n"
-                f"AssetBundle：{report.get('assetbundle_name')}\n"
+                f"{extract_line}"
+                f"AssetBundle 内部名：{report.get('assetbundle_name')}（根 prefab / 文件名使用 mod 名）\n"
                 f"B/1 Renderer：{renderer.get('type')}（骨骼 {renderer.get('bones')} 根）\n"
                 f"网格：{mesh.get('name')}（顶点 {mesh.get('vertices')}，子网格 {mesh.get('submeshes')}）\n"
                 f"材质：{report.get('material', {}).get('name')}；mainTex {tex.get('width')}x{tex.get('height')}\n"
