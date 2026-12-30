@@ -53,7 +53,6 @@ FONT_PARTS: dict[str, tuple[str, int, int, int]] = {
     "base": ("基础文字（表单、按钮、菜单、导航）", 12, 8, 20),
     "hero": ("首页大标题", 22, 14, 36),
     "page_title": ("功能页标题", 17, 12, 28),
-    "card_icon": ("首页卡片图标", 26, 14, 44),
     "card_title": ("首页卡片标题", 16, 12, 28),
     "hint": ("说明与提示文字", 9, 7, 16),
     "log": ("日志与文件预览", 9, 7, 16),
@@ -87,7 +86,6 @@ def build_style_sheet(sizes: dict[str, int] | None = None) -> str:
         f"QWidget, QMenuBar, QMenu, QMenu::item, QToolTip {{ font-size: {s['base']}px; }}\n"
         f"*#heroTitle {{ font-size: {s['hero']}px; }}\n"
         f"*#pageTitle {{ font-size: {s['page_title']}px; }}\n"
-        f"*#cardIcon {{ font-size: {s['card_icon']}px; }}\n"
         f"*#cardTitle {{ font-size: {s['card_title']}px; }}\n"
         f"*#hintText {{ font-size: {s['hint']}px; }}\n"
         f"*#logView, *#previewLabel {{ font-size: {s['log']}px; }}\n"

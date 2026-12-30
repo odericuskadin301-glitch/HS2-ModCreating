@@ -1,0 +1,80 @@
+/* HS2 Mod 工具集 · BA 風格補充樣式（僅補齊主題未覆蓋的版面與元件） */
+body{margin:0}
+.ba-app-shell{display:flex;flex-direction:column;min-height:100dvh;max-height:100dvh;overflow:hidden}
+.ba-topbar{padding:.45rem clamp(1rem,2.6vw,2.2rem);gap:1rem;min-height:0;border-bottom:1px solid var(--ba-line)}
+.ba-topbar::before{width:min(260px,50%);background-size:auto 150%;opacity:.45}
+.ba-brand-title{margin:0;width:min(190px,24vw);flex-shrink:0}
+.ba-brand-title h1{margin:0}
+.ba-brand-title img{display:block;width:100%;height:auto}
+.ba-topbar__actions{display:flex;flex-wrap:nowrap;gap:.4rem;align-items:center}
+.ba-topbar__actions .ba-button--sm{min-height:32px;padding:.28rem .78rem;font-size:.8rem}
+
+.app-body{flex:1;min-height:0;overflow:auto;padding:1.1rem clamp(1rem,3vw,2.6rem) 1.5rem}
+.view{max-width:1440px;margin:0 auto}
+.view-intro{margin-bottom:1rem}
+.view-title{margin:.25rem 0 .3rem;font-size:clamp(1.3rem,2.1vw,1.75rem);letter-spacing:-.04em;font-weight:800;color:var(--ba-navy)}
+
+.home-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.9rem}
+.home-card{flex-direction:column;align-items:stretch;gap:.65rem;margin-inline:0;padding:1.05rem 1.6rem 1.15rem 2.6rem}
+.home-card::before,.home-card::after{transform:skewX(-14deg)}
+.home-card::after{background-size:52px 38px}
+.home-card .ba-card__content{display:flex;flex-direction:column;gap:.3rem}
+.home-card h2{font-size:1.08rem}
+.home-card p{font-size:.86rem;line-height:1.45}
+.home-card .ba-button{--ba-button-angle:-14deg;align-self:flex-start;min-height:36px;padding:.4rem 1.25rem;font-size:.85rem}
+.home-card:last-child{grid-column:1/-1;flex-direction:row;align-items:center;justify-content:space-between;gap:1.2rem}
+.home-card:last-child .ba-button{align-self:center;flex:none}
+
+.workspace-grid{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(300px,1fr);gap:1.25rem;align-items:start}
+.side-stack{display:flex;flex-direction:column;gap:1.25rem;min-width:0}
+.workspace-grid>.ba-panel,.side-stack>.ba-panel{min-width:0}
+.workspace-grid h3,.sub-panel h3{margin:0 0 .8rem;font-size:1.02rem;letter-spacing:-.02em;color:var(--ba-navy)}
+
+.path-row{display:flex;gap:.5rem;align-items:center}
+.path-row .ba-input{flex:1}
+.two-col,.three-col{display:grid;gap:.9rem}
+.two-col{grid-template-columns:1fr 1fr}
+.three-col{grid-template-columns:repeat(3,minmax(0,1fr))}
+
+.ba-field{margin-block:.65rem}
+.ba-field .path-row{margin-top:.15rem}
+.ba-check{display:flex;align-items:center;gap:.55rem;margin:.8rem 0;font-size:.9rem;font-weight:600;cursor:pointer}
+.ba-check input{width:18px;height:18px;accent-color:var(--ba-icon);flex:none}
+.form-actions{display:flex;flex-wrap:wrap;gap:.8rem;margin-top:1.1rem;padding-top:1rem;border-top:1px solid var(--ba-line)}
+.sub-panel{margin-top:1.1rem;padding:1rem 1.1rem;background:#f4faff;border:1px solid #d6e8f4;border-radius:7px}
+.sub-panel .ba-button{margin-top:.6rem}
+.bone-combos{display:grid;gap:.45rem}
+.bone-combos .ba-field{margin:0;display:grid;grid-template-columns:150px 1fr;align-items:center;gap:.5rem}
+.bone-combos select:disabled{opacity:.55}
+
+.log-panel{display:flex;flex-direction:column;position:sticky;top:0;max-height:calc(100dvh - 12rem)}
+.log-box,.preview-box{margin:0;flex:1;min-height:260px;max-height:calc(100dvh - 16rem);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;
+  font-family:Consolas,"Microsoft YaHei UI",monospace;font-size:.82rem;line-height:1.55;color:var(--ba-ink);
+  background:#f3f8fc;border:1px solid #d6e5f0;border-radius:5px;padding:.75rem .9rem}
+.preview-box{min-height:120px;max-height:240px}
+.log-line--ok{color:#12855a}
+.log-line--warn{color:#b07400}
+.log-line--error{color:#b53429;font-weight:700}
+.log-line--info{color:#35465e}
+
+.font-fields{display:grid;gap:.5rem}
+.font-fields .ba-field{margin:0;display:grid;grid-template-columns:1fr 130px;align-items:center;gap:.8rem}
+.help-list{padding-left:1.3rem;line-height:1.7}
+.help-list li{margin-bottom:.55rem}
+.ba-bottom-nav{justify-content:center;flex-wrap:nowrap}
+.ba-bottom-nav__item{min-width:70px;max-width:150px}
+
+@media(max-width:1080px){
+  .workspace-grid{grid-template-columns:1fr}
+  .log-panel{position:static;max-height:none}
+  .log-box{min-height:180px;max-height:300px}
+}
+@media(max-width:760px){
+  .two-col,.three-col{grid-template-columns:1fr}
+  .home-grid{grid-template-columns:1fr}
+  .home-card:last-child{grid-column:auto;flex-direction:column;align-items:stretch}
+  .home-card:last-child .ba-button{align-self:flex-start}
+  .ba-topbar{flex-wrap:wrap}
+  .ba-topbar__actions{flex-wrap:wrap}
+  .ba-bottom-nav__label{font-size:.68rem}
+}

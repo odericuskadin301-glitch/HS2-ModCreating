@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>HS2 Mod 工具集</title>
+  <link rel="icon" type="image/png" href="assets/app-icon.png">
+  <link rel="stylesheet" href="assets/ba.css">
+  <link rel="stylesheet" href="assets/ba-variants.css">
+  <link rel="stylesheet" href="assets/ba-content.css">
+  <link rel="stylesheet" href="assets/ba-cursors.css">
+  <link rel="stylesheet" href="css/app.css">
+  <script src="qwebchannel.js"></script>
+  <script type="module" src="assets/ba-effects-upstream.js"></script>
+  <script type="module" src="js/app.js"></script>
+</head>
+<body>
+<main class="ba-theme ba-shell ba-app-shell" data-ba-effects="3">
+  <header class="ba-topbar">
+    <div class="ba-brand-title">
+      <h1><img data-ba-brand-logo src="assets/brand-logo.png" alt="HS2 Mod 工具集" width="190" height="56"></h1>
+    </div>
+    <div class="ba-topbar__actions" id="topbar-actions">
+      <button class="ba-button ba-button--secondary ba-button--sm" id="btn-sb3u" type="button">SB3U 设置</button>
+      <button class="ba-button ba-button--secondary ba-button--sm" id="btn-font" type="button">字体大小</button>
+      <button class="ba-button ba-button--secondary ba-button--sm" id="btn-columns" type="button">CSV 列设置</button>
+      <button class="ba-button ba-button--white ba-button--sm" id="btn-help" type="button">使用说明</button>
+    </div>
+  </header>
+
+  <div class="app-body">
+    <!-- 首页 -->
+    <section class="view" id="view-home">
+      <div class="view-intro">
+        <p class="ba-eyebrow">HS2 MOD TOOLKIT</p>
+        <h2 class="view-title">请选择一个功能进入</h2>
+      </div>
+      <div class="home-grid">
+        <article class="ba-card home-card">
+          <div class="ba-card__content">
+            <h2>HS2 Mod 模板填写</h2>
+            <p>替换 manifest.xml、更新 CSV 与 ID、重命名 .unity3d</p>
+          </div>
+          <button class="ba-button ba-button--card" type="button" data-go="template">进入 →</button>
+        </article>
+        <article class="ba-card home-card">
+          <div class="ba-card__content">
+            <h2>Blender 蒙皮预处理</h2>
+            <p>清空骨骼姿态，从人体网格插值传递权重并写回</p>
+          </div>
+          <button class="ba-button ba-button--card" type="button" data-go="skin">进入 →</button>
+        </article>
+        <article class="ba-card home-card">
+          <div class="ba-card__content">
+            <h2>权重处理（普通 / 高跟鞋）</h2>
+            <p>传递人体权重；高跟鞋输出脚骨角度</p>
+          </div>
+          <button class="ba-button ba-button--card" type="button" data-go="weight">进入 →</button>
+        </article>
+        <article class="ba-card home-card">
+          <div class="ba-card__content">
+            <h2>贴图替换（Unity3D）</h2>
+            <p>无损替换 .unity3d 中的 Texture2D</p>
+          </div>
+          <button class="ba-button ba-button--card" type="button" data-go="texture">进入 →</button>
+        </article>
+        <article class="ba-card home-card">
+          <div class="ba-card__content">
+            <h2>衣物 Mod 生成</h2>
+            <p>FBX / .blend 生成多材质衣物 .zipmod</p>
+          </div>
+          <button class="ba-button ba-button--card" type="button" data-go="clothes">进入 →</button>
+        </article>
+      </div>
+    </section>
+
+    <!-- 模板填写 -->
+    <section class="view" id="view-template" hidden>
+      <div class="view-intro"><p class="ba-eyebrow">TEMPLATE / 01</p><h2 class="view-title">HS2 Mod 模板填写</h2>
+        <p class="ba-help">一次填写一个 mod 模板：替换 manifest.xml 信息、更新 CSV、重命名 .unity3d，并按模板类型处理服装分类或高跟鞋权重参数。</p></div>
+      <div class="workspace-grid">
+        <form class="ba-panel" id="form-template" novalidate>
+          <h3>mod 模板信息</h3>
+          <label class="ba-field">模板类型<select class="ba-input" id="tpl-type"></select></label>
+          <label class="ba-field">mod 名称<input class="ba-input" id="tpl-name" placeholder="例如：MyNewHair01"></label>
+          <label class="ba-field">模板地址
+            <div class="path-row"><input class="ba-input" id="tpl-addr" placeholder="选择包含 manifest.xml / csv / .unity3d 的模板文件夹"><button class="ba-button ba-button--secondary" type="button" data-browse="dir" data-target="tpl-addr">浏览...</button></div>
+          </label>
+          <div id="tpl-params">
+            <div data-tpl-param="clothes" hidden>
+              <label class="ba-field">服装类型(A1)<select class="ba-input" id="tpl-clothes"></select></label>
+              <p class="ba-help">写入 CSV 开头 A1 位置的分类数字（240-247）。</p>
+            </div>
+            <div data-tpl-param="heels" hidden>
+              <label class="ba-field">heelID（同 ID）
+                <div class="path-row"><input class="ba-input" id="tpl-heelid" readonly><button class="ba-button ba-button--secondary" type="button" id="tpl-regen-id">重新生成</button></div>
+              </label>
+              <label class="ba-field">foot01 roll vec<input class="ba-input" id="tpl-foot01" value="0.0"></label>
+              <label class="ba-field">foot02 roll vec<input class="ba-input" id="tpl-foot02" value="0.0"></label>
+              <label class="ba-field">toes01 roll vec<input class="ba-input" id="tpl-toes01" value="0.0"></label>
+              <p class="ba-help">heelID 由日期时间种子生成，与 CSV 的 ID 及 &lt;heel id&gt; 同步。</p>
+            </div>
+            <p class="ba-help" data-tpl-param="plain">该模板无需额外参数，仅执行通用操作。</p>
+          </div>
+          <label class="ba-check"><input type="checkbox" id="tpl-backup"><span class="ba-check__text">修改前创建备份文件夹（_bak_时间戳）</span></label>
+          <div class="form-actions">
+            <button class="ba-button" type="submit" id="tpl-run">开始填写</button>
+            <button class="ba-button ba-button--secondary" type="button" id="tpl-reset">重置</button>
+            <button class="ba-button ba-button--white" type="button" id="tpl-sample">创建示例模板</button>
+          </div>
+        </form>
+        <div class="side-stack">
+          <div class="ba-panel"><h3>模板文件预览</h3><pre class="preview-box" id="tpl-preview">选择模板地址后自动显示检测到的文件与 CSV 前几行</pre></div>
+          <div class="ba-panel log-panel"><h3>运行日志</h3><pre class="log-box" id="tpl-log"></pre></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 蒙皮预处理 -->
+    <section class="view" id="view-skin" hidden>
+      <div class="view-intro"><p class="ba-eyebrow">SKIN / 02</p><h2 class="view-title">Blender 蒙皮预处理</h2>
+        <p class="ba-help">在 Blender 后台工程中：清空 Armature 全部骨骼 Pose → 从 o_body_cf_0 表面直接插值传递权重 → 校验并原子写回。不会修改目标网格顶点、UV、对象矩阵或修改器。</p></div>
+      <div class="workspace-grid">
+        <form class="ba-panel" id="form-skin" novalidate>
+          <h3>输入参数</h3>
+          <label class="ba-field">Blender 程序<div class="path-row"><input class="ba-input" id="skin-blender"><button class="ba-button ba-button--secondary" type="button" data-browse="file" data-target="skin-blender" data-filter="Blender (blender.exe);;可执行文件 (*.exe);;所有文件 (*)">浏览...</button></div></label>
+          <label class="ba-field">待处理工程<div class="path-row"><input class="ba-input" id="skin-blend" placeholder="选择待处理的 .blend 工程；处理前请先关闭 Blender GUI 中同一工程"><button class="ba-button ba-button--secondary" type="button" data-browse="file" data-target="skin-blend" data-filter="Blender 工程 (*.blend);;所有文件 (*)">浏览...</button></div></label>
+          <label class="ba-field">输出工程<div class="path-row"><input class="ba-input" id="skin-output" placeholder="留空 = 校验通过后覆盖原工程；也可指定另存为的新 .blend"><button class="ba-button ba-button--secondary" type="button" data-browse="save" data-target="skin-output" data-filter="Blender 工程 (*.blend);;所有文件 (*)">另存为...</button></div></label>
+          <label class="ba-field">Armature 对象<input class="ba-input" id="skin-armature" value="Armature"></label>
+          <label class="ba-field">人体源网格<input class="ba-input" id="skin-body" value="o_body_cf_0"></label>
+          <label class="ba-field">目标网格<input class="ba-input" id="skin-targets" value="shoe" placeholder="无额外骨骼的目标模型，如 shoe 或 shoe,boot；逗号/换行分隔"></label>
+          <div class="two-col">
+            <label class="ba-field">最大骨骼影响<input class="ba-input" type="number" id="skin-maxinf" min="1" max="4" value="4"></label>
+            <label class="ba-field">处理超时（秒）<input class="ba-input" type="number" id="skin-timeout" min="30" max="3600" value="600"></label>
+          </div>
+          <label class="ba-check"><input type="checkbox" id="skin-backup" checked><span class="ba-check__text">覆盖原工程前创建备份（原文件名_bak_时间戳.blend）</span></label>
+          <p class="ba-help">权重按世界坐标下的最近身体表面重心插值；每顶点保留最强的 1～4 个真实 Armature 骨骼并归一化。仅适用于没有需要保留的额外饰品骨的模型。</p>
+          <div class="form-actions"><button class="ba-button" type="submit" id="skin-run">开始清空姿态并传递权重</button></div>
+        </form>
+        <div class="ba-panel log-panel"><h3>处理日志</h3><pre class="log-box" id="skin-log"></pre></div>
+      </div>
+    </section>
+
+    <!-- 权重处理 -->
+    <section class="view" id="view-weight" hidden>
+      <div class="view-intro"><p class="ba-eyebrow">WEIGHT / 03</p><h2 class="view-title">权重处理（普通模型 / 高跟鞋）</h2>
+        <p class="ba-help">高跟鞋模型单独走 Pose→Rest→反向→烘鞋流程并输出 foot01/foot02/toes01 三个角度；普通模型清空 Armature 姿态后直接传递 o_body_cf_0 人体权重。两者不能重叠，处理前后校验矩阵与权重。</p></div>
+      <div class="workspace-grid">
+        <form class="ba-panel" id="form-weight" novalidate>
+          <h3>输入参数</h3>
+          <label class="ba-field">Blender 程序<div class="path-row"><input class="ba-input" id="w-blender"><button class="ba-button ba-button--secondary" type="button" data-browse="file" data-target="w-blender" data-filter="Blender (blender.exe);;可执行文件 (*.exe);;所有文件 (*)">浏览...</button></div></label>
+          <label class="ba-field">待处理工程<div class="path-row"><input class="ba-input" id="w-blend"><button class="ba-button ba-button--secondary" type="button" data-browse="file" data-target="w-blend" data-filter="Blender 工程 (*.blend);;所有文件 (*)">浏览...</button></div></label>
+          <label class="ba-field">输出工程<div class="path-row"><input class="ba-input" id="w-output" placeholder="留空 = 校验通过后覆盖原工程"><button class="ba-button ba-button--secondary" type="button" data-browse="save" data-target="w-output" data-filter="Blender 工程 (*.blend);;所有文件 (*)">另存为...</button></div></label>
+          <label class="ba-field">Armature 对象<input class="ba-input" id="w-armature" placeholder="留空 = 自动解析 Armature / Armature.001"></label>
+          <label class="ba-field">人体源网格<input class="ba-input" id="w-body" value="o_body_cf_0"></label>
+          <label class="ba-field">普通权重模型<input class="ba-input" id="w-normal" placeholder="无额外骨骼的模型，如 top,glove；逗号/换行分隔；可留空"></label>
+          <label class="ba-field">高跟鞋模型<input class="ba-input" id="w-heel" placeholder="高跟鞋模型名，如 shoe；留空则只处理普通模型"></label>
+          <div class="three-col">
+            <label class="ba-field">最大骨骼影响<input class="ba-input" type="number" id="w-maxinf" min="1" max="4" value="4"></label>
+            <label class="ba-field">左右角度容差<input class="ba-input" type="number" id="w-tol" min="0" max="5" step="0.01" value="0.05"></label>
+            <label class="ba-field">处理超时（秒）<input class="ba-input" type="number" id="w-timeout" min="30" max="3600" value="600"></label>
+          </div>
+          <label class="ba-check"><input type="checkbox" id="w-backup" checked><span class="ba-check__text">覆盖原工程前创建备份（原文件名_bak_时间戳.blend）</span></label>
+          <div class="sub-panel"><h3>脚骨自动匹配（可手工覆盖）</h3><div id="w-bone-combos" class="bone-combos"></div>
+            <button class="ba-button ba-button--secondary" type="button" id="w-analyze">解析脚骨与角度（只读检测）</button></div>
+          <div class="sub-panel"><h3>高跟鞋输出角度</h3>
+            <div class="three-col">
+              <label class="ba-field">foot01<input class="ba-input" id="w-a-foot01" readonly placeholder="待解析"></label>
+              <label class="ba-field">foot02<input class="ba-input" id="w-a-foot02" readonly placeholder="待解析"></label>
+              <label class="ba-field">toes01<input class="ba-input" id="w-a-toes01" readonly placeholder="待解析"></label>
+            </div>
+            <button class="ba-button" type="button" id="w-fill-angles">把三个角度填入模板参数</button></div>
+          <div class="form-actions"><button class="ba-button" type="submit" id="w-run">开始权重处理</button></div>
+        </form>
+        <div class="ba-panel log-panel"><h3>处理日志</h3><pre class="log-box" id="w-log"></pre></div>
+      </div>
+    </section>
+
+    <!-- 贴图替换 -->
+    <section class="view" id="view-texture" hidden>
+      <div class="view-intro"><p class="ba-eyebrow">TEXTURE / 04</p><h2 class="view-title">贴图替换（Unity3D 无损重写）</h2>
+        <p class="ba-help">替换 .unity3d（AssetBundle）中 Texture2D 的贴图：PNG 转 RGBA32 并按指定 mipmap 层数重新生成，以原始打包设置（packer=original）重写；其余对象保持无损，回读校验通过后原子写回。</p></div>
+      <div class="workspace-grid">
+        <form class="ba-panel" id="form-texture" novalidate>
+          <h3>输入参数</h3>
+          <label class="ba-field">源 .unity3d<div class="path-row"><input class="ba-input" id="tex-bundle"><button class="ba-button ba-button--secondary" type="button" data-browse="file" data-target="tex-bundle" data-filter="Unity3D 资源 (*.unity3d *.bundle *.ab *.assetbundle);;所有文件 (*)">浏览...</button></div></label>
+          <label class="ba-field">替换 PNG<div class="path-row"><input class="ba-input" id="tex-png"><button class="ba-button ba-button--secondary" type="button" data-browse="file" data-target="tex-png" data-filter="PNG 图片 (*.png);;所有文件 (*)">浏览...</button></div></label>
+          <label class="ba-field">输出 .unity3d<div class="path-row"><input class="ba-input" id="tex-output" placeholder="留空 = 校验通过后覆盖源 .unity3d；也可另存为新文件"><button class="ba-button ba-button--secondary" type="button" data-browse="save" data-target="tex-output" data-filter="Unity3D 资源 (*.unity3d);;所有文件 (*)">另存为...</button></div></label>
+          <label class="ba-field">目标 Texture2D<div class="path-row"><select class="ba-input" id="tex-combo"><option value="">（自动：第一个 Texture2D）</option></select><button class="ba-button ba-button--secondary" type="button" id="tex-detect">检测贴图</button></div></label>
+          <label class="ba-field">Mipmap 数量<input class="ba-input" type="number" id="tex-mip" min="1" max="16" value="13"></label>
+          <label class="ba-check"><input type="checkbox" id="tex-backup" checked><span class="ba-check__text">覆盖原 .unity3d 前创建备份（原文件名_bak_时间戳.unity3d）</span></label>
+          <p class="ba-help">图片尺寸小于原有贴图时会按 PNG 尺寸重建；仅替换选中的 Texture2D，不修改网格、材质引用与其它对象。</p>
+          <div class="form-actions"><button class="ba-button" type="submit" id="tex-run">开始替换贴图</button></div>
+        </form>
+        <div class="ba-panel log-panel"><h3>处理日志</h3><pre class="log-box" id="tex-log"></pre></div>
+      </div>
+    </section>
+
+    <!-- 衣物 Mod 生成 -->
+    <section class="view" id="view-clothes" hidden>
+      <div class="view-intro"><p class="ba-eyebrow">CLOTHES / 05</p><h2 class="view-title">无额外骨骼多材质衣物 Mod 生成（最多 5 个材质）</h2>
+        <p class="ba-help">复制「衣服mod模板」并填写 manifest/CSV → 写入预览图 → UnityPy + SB3U 导入 FBX 的 Armature 骨骼与 1-5 个单材质网格到 B/1、B/2… → 复制 AIT cloth 并为每个网格绑定各自贴图的 mainTex → 校验并打包为仅存储的 .zipmod。</p></div>
+      <div class="workspace-grid">
+        <form class="ba-panel" id="form-clothes" novalidate>
+          <h3>生成参数</h3>
+          <label class="ba-field">mod 名称<input class="ba-input" id="cl-name" placeholder="例如：MyClothes01（同时用于 .unity3d、预览图、zipmod 与 CSV/manifest）"></label>
+          <label class="ba-field">输出目录<div class="path-row"><input class="ba-input" id="cl-output" placeholder="选择一个空目录；成功后包含 abdata、manifest.xml 与 mod名.zipmod"><button class="ba-button ba-button--secondary" type="button" data-browse="dir" data-target="cl-output">浏览...</button></div></label>
+          <label class="ba-field">来源方式<select class="ba-input" id="cl-source"><option value="direct">直接指定 FBX 与贴图</option><option value="blend">从 Blender 工程自动提取（.blend + 衣物名称）</option></select></label>
+          <div id="cl-direct">
+            <label class="ba-field">FBX 文件<div class="path-row"><input class="ba-input" id="cl-fbx" placeholder="FBX 文件（ImportedFrame 首项须为 Armature；每个 ImportedMesh 须为单材质，最多 5 个网格）"><button class="ba-button ba-button--secondary" type="button" data-browse="file" data-target="cl-fbx" data-filter="FBX 模型 (*.fbx);;所有文件 (*)">浏览...</button></div></label>
+            <label class="ba-field">贴图<div class="path-row"><input class="ba-input" id="cl-texture" placeholder="贴图路径（最多 5 张，按 FBX 的 ImportedMesh 顺序用 ; 分隔；只填 1 张时由所有网格复用）"><button class="ba-button ba-button--secondary" type="button" data-browse="file" data-target="cl-texture" data-filter="图片 (*.png *.jpg *.jpeg *.webp *.bmp *.tga);;所有文件 (*)">浏览...</button></div></label>
+          </div>
+          <div id="cl-blend" hidden>
+            <label class="ba-field">Blender 工程<div class="path-row"><input class="ba-input" id="cl-blendfile" placeholder="选择 .blend 工程（只读打开，不保存原工程）"><button class="ba-button ba-button--secondary" type="button" data-browse="file" data-target="cl-blendfile" data-filter="Blender 工程 (*.blend);;所有文件 (*)">浏览...</button></div></label>
+            <label class="ba-field">衣物名称<div class="path-row"><input class="ba-input" id="cl-garment" list="cl-garment-list" placeholder="衣物网格对象名，如 glove（也可写唯一片段）"><datalist id="cl-garment-list"></datalist><button class="ba-button ba-button--secondary" type="button" id="cl-scan">扫描候选</button></div></label>
+            <label class="ba-field">Blender 程序<div class="path-row"><input class="ba-input" id="cl-blender"><button class="ba-button ba-button--secondary" type="button" data-browse="file" data-target="cl-blender" data-filter="Blender (blender.exe);;可执行文件 (*.exe);;所有文件 (*)">浏览...</button></div></label>
+            <p class="ba-help">按衣物名称找到网格对象 → 统计实际使用的 1-5 个材质（超过 5 个会提示）→ 在内存中按材质拆成多个单材质网格导出 FBX 与贴图；原 .blend 只读打开。</p>
+          </div>
+          <label class="ba-field">预览图<div class="path-row"><input class="ba-input" id="cl-preview" placeholder="预览图（PNG/JPG 等，自动转为 PNG）；Blender 模式留空则自动用第一张提取贴图生成缩略图"><button class="ba-button ba-button--secondary" type="button" data-browse="file" data-target="cl-preview" data-filter="图片 (*.png *.jpg *.jpeg *.webp *.bmp *.tga);;所有文件 (*)">浏览...</button></div></label>
+          <label class="ba-field">服装类型(A1)<select class="ba-input" id="cl-type"></select></label>
+          <label class="ba-field">SB3U 工具<div class="path-row"><input class="ba-input" id="cl-sb3u" readonly><button class="ba-button ba-button--secondary" type="button" id="cl-sb3u-setting">设置...</button></div></label>
+          <p class="ba-help">输出目录需为空；生成过程先在输出目录同级的暂存目录完成，全部校验通过后才整体移入并生成 mod名.zipmod。所有地址输入兼容 / 与 \、引号和相对路径。</p>
+          <div class="form-actions"><button class="ba-button" type="submit" id="cl-run">生成衣物 mod</button><button class="ba-button ba-button--secondary" type="button" id="cl-reset">重置</button></div>
+        </form>
+        <div class="ba-panel log-panel"><h3>运行日志</h3><pre class="log-box" id="cl-log"></pre></div>
+      </div>
+    </section>
+  </div>
+
+  <nav class="ba-bottom-nav" aria-label="主功能" id="bottom-nav">
+    <button class="ba-bottom-nav__item" type="button" data-go="home" aria-current="page"><svg class="ba-bottom-nav__icon" aria-hidden="true"><use href="assets/bottom-nav-icons.svg#nav-home"/></svg><span class="ba-bottom-nav__label">初始界面</span></button>
+    <button class="ba-bottom-nav__item" type="button" data-go="template"><svg class="ba-bottom-nav__icon" aria-hidden="true"><use href="assets/bottom-nav-icons.svg#nav-missions"/></svg><span class="ba-bottom-nav__label">模板填写</span></button>
+    <button class="ba-bottom-nav__item" type="button" data-go="skin"><svg class="ba-bottom-nav__icon" aria-hidden="true"><use href="assets/bottom-nav-icons.svg#nav-resources"/></svg><span class="ba-bottom-nav__label">蒙皮预处理</span></button>
+    <button class="ba-bottom-nav__item" type="button" data-go="weight"><svg class="ba-bottom-nav__icon" aria-hidden="true"><use href="assets/bottom-nav-icons.svg#nav-action"/></svg><span class="ba-bottom-nav__label">权重处理</span></button>
+    <button class="ba-bottom-nav__item" type="button" data-go="texture"><svg class="ba-bottom-nav__icon" aria-hidden="true"><use href="assets/bottom-nav-icons.svg#nav-messages"/></svg><span class="ba-bottom-nav__label">贴图替换</span></button>
+    <button class="ba-bottom-nav__item" type="button" data-go="clothes"><svg class="ba-bottom-nav__icon" aria-hidden="true"><use href="assets/bottom-nav-icons.svg#nav-bell"/></svg><span class="ba-bottom-nav__label">衣物生成</span></button>
+    <div class="ba-bottom-nav__meta"><svg class="ba-motifs" aria-hidden="true"><use href="assets/navigation.svg#motifs"/></svg></div>
+  </nav>
+</main>
+
+<!-- 通用對話框 -->
+<dialog class="ba-theme ba-dialog" id="dlg-message" aria-labelledby="dlg-message-title">
+  <div class="ba-dialog__header"><h2 class="ba-heading" id="dlg-message-title">提示</h2>
+    <button class="ba-dialog__close" type="button" data-close="dlg-message" aria-label="关闭"><i class="ba-icon ba-icon--close" aria-hidden="true"></i></button></div>
+  <div class="ba-dialog__body"><p id="dlg-message-text" style="white-space:pre-wrap;margin:0"></p></div>
+  <div class="ba-dialog__footer"><span></span><button class="ba-button" type="button" data-close="dlg-message">确定</button></div>
+</dialog>
+
+<dialog class="ba-theme ba-dialog" id="dlg-sb3u" aria-labelledby="dlg-sb3u-title">
+  <div class="ba-dialog__header"><h2 class="ba-heading" id="dlg-sb3u-title">SB3U 工具地址设置</h2>
+    <button class="ba-dialog__close" type="button" data-close="dlg-sb3u" aria-label="关闭"><i class="ba-icon ba-icon--close" aria-hidden="true"></i></button></div>
+  <div class="ba-dialog__body">
+    <p class="ba-help">选择 SB3U 发行包里的 SB3UtilityScript.exe（与 SB3Utility.dll、plugins 目录同级）。</p>
+    <label class="ba-field">SB3U 工具<div class="path-row"><input class="ba-input" id="sb3u-path"><button class="ba-button ba-button--secondary" type="button" data-browse="file" data-target="sb3u-path" data-filter="SB3U 工具 (SB3UtilityScript.exe SB3UtilityGUI.exe);;可执行文件 (*.exe);;所有文件 (*)">浏览...</button></div></label>
+    <div class="ba-dialog__actions"><button class="ba-button ba-button--secondary" type="button" data-close="dlg-sb3u">取消</button><button class="ba-button" type="button" id="sb3u-save">保存设置</button></div>
+  </div>
+</dialog>
+
+<dialog class="ba-theme ba-dialog" id="dlg-font" aria-labelledby="dlg-font-title">
+  <div class="ba-dialog__header"><h2 class="ba-heading" id="dlg-font-title">字体大小设置</h2>
+    <button class="ba-dialog__close" type="button" data-close="dlg-font" aria-label="关闭"><i class="ba-icon ba-icon--close" aria-hidden="true"></i></button></div>
+  <div class="ba-dialog__body"><p class="ba-help">按部分调整字号（px），确定后立即生效并记住设置。</p>
+    <div id="font-fields" class="font-fields"></div>
+    <div class="ba-dialog__actions"><button class="ba-button ba-button--secondary" type="button" id="font-reset">恢复默认</button><button class="ba-button ba-button--secondary" type="button" data-close="dlg-font">取消</button><button class="ba-button" type="button" id="font-save">保存</button></div>
+  </div>
+</dialog>
+
+<dialog class="ba-theme ba-dialog" id="dlg-columns" aria-labelledby="dlg-columns-title">
+  <div class="ba-dialog__header"><h2 class="ba-heading" id="dlg-columns-title">CSV 列设置（无表头时使用）</h2>
+    <button class="ba-dialog__close" type="button" data-close="dlg-columns" aria-label="关闭"><i class="ba-icon ba-icon--close" aria-hidden="true"></i></button></div>
+  <div class="ba-dialog__body"><p class="ba-help">留空或 0 表示自动识别表头；仅当模板 CSV 无表头时填写列号（从 1 开始）。</p>
+    <div id="column-fields" class="font-fields"></div>
+    <div class="ba-dialog__actions"><button class="ba-button ba-button--secondary" type="button" data-close="dlg-columns">取消</button><button class="ba-button" type="button" id="columns-save">保存</button></div>
+  </div>
+</dialog>
+
+<dialog class="ba-theme ba-dialog ba-dialog--wide" id="dlg-help" aria-labelledby="dlg-help-title">
+  <div class="ba-dialog__header"><h2 class="ba-heading" id="dlg-help-title">使用说明</h2>
+    <button class="ba-dialog__close" type="button" data-close="dlg-help" aria-label="关闭"><i class="ba-icon ba-icon--close" aria-hidden="true"></i></button></div>
+  <div class="ba-dialog__body">
+    <p>初始界面提供五个功能入口，可通过顶部导航或底部图标栏切换，所有操作均在当前窗口内完成：</p>
+    <ol class="help-list">
+      <li><b>HS2 Mod 模板填写</b>：选择模板类型、填写 mod 名称与模板地址及对应参数，点击「开始填写」。衣服/带动骨衣服选择服装类型（240-247）；高跟鞋 heelID 由日期时间种子生成，填写 foot01/foot02/toes01；CSV 无表头可在「CSV 列设置」指定列号。</li>
+      <li><b>Blender 蒙皮预处理</b>：选择 Blender 程序与 .blend 工程，设置 Armature、人体源网格与目标网格，点击「开始清空姿态并传递权重」。处理前请关闭 Blender GUI 中打开的同一工程。</li>
+      <li><b>权重处理（普通/高跟鞋）</b>：高跟鞋模型单独走 Pose→Rest→反向→烘鞋流程并输出 foot01/foot02/toes01 三个角度；可先「解析脚骨与角度」查看六根脚骨并手工覆盖，完成后点「把三个角度填入模板参数」联动高跟鞋模板填写。</li>
+      <li><b>贴图替换（Unity3D）</b>：选择 .unity3d 与替换 PNG，可先「检测贴图」选择目标 Texture2D 并设置 mipmap 层数；按 RGBA32 重建贴图、以原始打包设置无损重写，回读校验通过后原子写回，覆盖前可备份。</li>
+      <li><b>衣物 Mod 生成（最多 5 个材质，兼容单材质）</b>：选择空输出目录、mod 名、预览图与服装类型，在「SB3U 设置」中配置 SB3UtilityScript.exe；来源可选直接指定 FBX + 贴图（; 分隔），或 .blend + 衣物名称自动拆分提取；校验后输出 abdata、manifest.xml 与仅存储的 mod名.zipmod。</li>
+    </ol>
+    <p class="ba-help">通用操作：替换 manifest.xml 的 guid/name/author 为 modName；CSV 的 ID 设为日期时间种子随机数，Name/MainData/ThumbTex 设为 modName，MainAB 设为 chara/{modName}.unity3d；重命名 .unity3d 文件。</p>
+  </div>
+</dialog>
+</body>
+</html>
