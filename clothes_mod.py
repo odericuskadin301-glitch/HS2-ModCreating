@@ -1,4 +1,4 @@
-"""无额外骨骼单材质衣物 mod 生成核心逻辑。
+"""无额外骨骼多材质衣物 mod 生成核心逻辑（最多 5 个材质，兼容单材质）。
 
 流程：
 1. 复制 ``resource/衣服mod模板`` 到输出目录（先在输出目录同级的暂存目录中完成，成功后整体移入）。
@@ -10,11 +10,11 @@
    与正常显示的同款 mod 一致）；为了绕过 SB3U 22.3.5 对模板 ``CmpClothes`` 脚本解析失败的
    问题，临时把该 MonoBehaviour 的原始数据保存到工作目录并从包中摘下。
 5. 生成 SB3U 脚本并由 ``sb3u/runner.ps1``（驱动 SB3Utility.ScriptMain）执行：
-   ImportFbx → MergeFrame(Armature 根) → ReplaceMeshRenderer(B/1) →
+   ImportFbx → MergeFrame(Armature 根) → 对每个网格执行 ReplaceMeshRenderer(B/1..B/N) →
    AlignMeshWithSkinnedMeshRenderer（修正 BindPose 尺度/朝向，否则蒙皮后不可见）→
-   绑定模板的 ``AIT cloth`` 材质 → ImportTexture 并设置材质 mainTex(index=7) → SaveUnity3d。
+   复制 N 份模板 ``AIT cloth`` 材质、逐网格绑定并设置各自 mainTex(index=7) → SaveUnity3d。
 6. UnityPy：把保存的 CmpClothes 原始数据挂回根 GameObject，把 ``rendCheckVisible``
-   设为 B/1 下新建的 SkinnedMeshRenderer，清空 ``rendNormal01``（正常 mod 均为空数组，
+   设为 B/1..B/N 下全部 SkinnedMeshRenderer 的引用数组，清空 ``rendNormal01``（正常 mod 均为空数组，
    模板里的空引用占位会干扰游戏逻辑）；把新 MB 与全部 MonoScript 补进 AssetBundle 的
    ``m_PreloadTable`` 并扩展主 GameObject 容器的预加载范围，回读校验。
 7. 将 ``abdata`` 与 ``manifest.xml`` 以 ZIP_STORED（仅存储）打包为 ``{mod名}.zipmod``。
@@ -29,6 +29,7 @@ import gc
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -48,6 +49,7 @@ LogFn = Callable[[str, str], None]
 
 TEMPLATE_DIR_NAME = "衣服mod模板"
 MATERIAL_NAME = "AIT cloth"
+MAX_MATERIALS = 5
 MAIN_TEX_PROPERTY_INDEX = 7
 CMPCLOTHES_CLASS = "CmpClothes"
 DEFAULT_MOD_TYPE = 240
@@ -82,6 +84,8 @@ class ClothesModTask:
     blend_file: str = ""
     garment_name: str = ""
     blender_exe: str = ""
+    # 直接指定 FBX 模式：可选的多贴图列表（按 ImportedMesh 顺序）；留空时解析 texture_file
+    texture_files: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -144,14 +148,77 @@ def _emit(log: LogFn | None, lines: list[tuple[str, str]], level: str, message: 
         log(level, message)
 
 
-def _resolve_file(raw: str, label: str) -> Path:
-    text = (raw or "").strip().strip('"')
+def normalize_input_path(raw: str) -> str:
+    """规范化界面输入的路径：支持正/反斜杠、引号、环境变量与用户目录。"""
+    text = (raw or "").strip().strip('"').strip("'")
+    if not text:
+        return ""
+    text = os.path.expandvars(text)
+    text = os.path.expanduser(text)
+    if os.name == "nt":
+        text = text.replace("/", "\\")
+    return text
+
+
+def _input_path_candidates(text: str) -> list[Path]:
+    path = Path(text).expanduser()
+    if path.is_absolute():
+        return [path]
+    bases = [Path.cwd()]
+    base = app_root()
+    for _ in range(7):
+        bases.append(base)
+        if base.parent == base:
+            break
+        base = base.parent
+    out: list[Path] = []
+    seen: set[str] = set()
+    for base in bases:
+        candidate = (base / path).resolve()
+        key = str(candidate).lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(candidate)
+    return out
+
+
+def resolve_input_file(raw: str, label: str) -> Path:
+    """解析已存在的输入文件；相对路径会依次尝试当前目录、工具目录与工作区。"""
+    text = normalize_input_path(raw)
     if not text:
         raise ClothesModError(f"请选择{label}")
+    for path in _input_path_candidates(text):
+        if path.is_file():
+            return path
+    raise ClothesModError(f"{label}不存在：{Path(text)}")
+
+
+def _resolve_file(raw: str, label: str) -> Path:
+    return resolve_input_file(raw, label)
+
+
+def _resolve_output_dir(raw: str) -> Path:
+    text = normalize_input_path(raw)
+    if not text:
+        raise ClothesModError("请选择输出目录")
     path = Path(text).expanduser()
-    if not path.is_file():
-        raise ClothesModError(f"{label}不存在：{path}")
-    return path.resolve()
+    if path.is_absolute():
+        return path.resolve()
+    candidates = _input_path_candidates(text)
+    for candidate in candidates:
+        if candidate.parent.exists():
+            return candidate
+    return candidates[0]
+
+
+def parse_texture_inputs(raw: str) -> list[str]:
+    """把分号或换行分隔的贴图地址拆成列表；保持输入顺序。"""
+    parts: list[str] = []
+    for item in re.split(r"[\r\n;]+", raw or ""):
+        text = item.strip().strip('"').strip("'")
+        if text:
+            parts.append(text)
+    return parts
 
 
 def _validate_mod_name(name: str) -> None:
@@ -172,10 +239,7 @@ def validate_clothes_task(task: ClothesModTask) -> dict[str, Any]:
     mod_name = (task.mod_name or "").strip()
     _validate_mod_name(mod_name)
 
-    out_text = (task.output_dir or "").strip().strip('"')
-    if not out_text:
-        raise ClothesModError("请选择输出目录")
-    output = Path(out_text).expanduser().resolve()
+    output = _resolve_output_dir(task.output_dir)
     tmpl = template_dir().resolve()
     if output == tmpl or tmpl in output.parents or output in tmpl.parents:
         raise ClothesModError("输出目录不能与模板目录重叠")
@@ -204,13 +268,14 @@ def validate_clothes_task(task: ClothesModTask) -> dict[str, Any]:
         raise ClothesModError("服装类型必须为 240-247")
 
     Image = _require_pillow()
-    blend_text = (task.blend_file or "").strip().strip('"')
+    blend_text = normalize_input_path(task.blend_file)
     blend_path: Path | None = None
     blender_path: Path | None = None
     garment = ""
     preview: Path | None = None
     fbx: Path | None = None
     texture: Path | None = None
+    textures: list[Path] = []
 
     if blend_text:
         garment = (task.garment_name or "").strip()
@@ -224,7 +289,7 @@ def validate_clothes_task(task: ClothesModTask) -> dict[str, Any]:
         except blend_extract.BlendExtractError as exc:
             raise ClothesModError(str(exc)) from exc
         # Blender 模式下预览图可选：留空则提取后用贴图自动生成缩略图
-        if (task.preview_image or "").strip():
+        if normalize_input_path(task.preview_image):
             preview = _resolve_file(task.preview_image, "预览图")
             try:
                 with Image.open(preview) as im:
@@ -234,10 +299,23 @@ def validate_clothes_task(task: ClothesModTask) -> dict[str, Any]:
     else:
         preview = _resolve_file(task.preview_image, "预览图")
         fbx = _resolve_file(task.fbx_file, "FBX 文件")
-        texture = _resolve_file(task.texture_file, "贴图文件")
         if fbx.suffix.lower() != ".fbx":
             raise ClothesModError(f"FBX 文件扩展名应为 .fbx：{fbx}")
-        for label, path in (("预览图", preview), ("贴图", texture)):
+        raw_textures: list[str] = []
+        for item in (task.texture_files or []):
+            raw_textures.extend(parse_texture_inputs(str(item)))
+        if not raw_textures:
+            raw_textures = parse_texture_inputs(task.texture_file)
+        if not raw_textures:
+            raise ClothesModError("请选择贴图文件")
+        if len(raw_textures) > MAX_MATERIALS:
+            raise ClothesModError(
+                f"贴图数量为 {len(raw_textures)}，当前模块最多支持 {MAX_MATERIALS} 个材质/网格"
+            )
+        for index, raw in enumerate(raw_textures, 1):
+            textures.append(_resolve_file(raw, f"贴图 {index}"))
+        texture = textures[0]
+        for label, path in (("预览图", preview), *[(f"贴图 {i}", p) for i, p in enumerate(textures, 1)]):
             try:
                 with Image.open(path) as im:
                     im.verify()
@@ -249,6 +327,7 @@ def validate_clothes_task(task: ClothesModTask) -> dict[str, Any]:
         "preview": preview,
         "fbx": fbx,
         "texture": texture,
+        "textures": textures,
         "sb3u_exe": sb3u,
         "mod_type": mod_type,
         "template": tmpl,
@@ -386,6 +465,32 @@ def _component_objects(sf, go_pid: int) -> list[Any]:
     return out
 
 
+def _b_renderer_slots(sf, h: dict[str, Any], root_tr: int) -> list[dict[str, Any]]:
+    """按 B/1..B/5 顺序返回连续的网格槽位（每槽恰好一个 Renderer）。"""
+    b_tr = _child_tr(h, root_tr, "B")
+    if b_tr is None:
+        raise ClothesModError("找不到 B 节点")
+    slots: list[dict[str, Any]] = []
+    for index in range(1, MAX_MATERIALS + 1):
+        slot_tr = _child_tr(h, b_tr, str(index))
+        renderers: list[Any] = []
+        if slot_tr is not None:
+            go_pid = h["tr_go"].get(slot_tr, 0)
+            renderers = [o for o in _component_objects(sf, go_pid) if o.class_id in RENDERER_CLASS_IDS]
+        if not renderers:
+            continue
+        if index != len(slots) + 1:
+            raise ClothesModError(
+                f"B/{index} 的网格槽位不连续：网格应依次放在 B/1..B/N（当前已有 {len(slots)} 个）"
+            )
+        if len(renderers) != 1:
+            raise ClothesModError(f"B/{index}/ 下应有 1 个 MeshRenderer/SkinnedMeshRenderer，实际 {len(renderers)} 个")
+        slots.append({"index": index, "frame": int(slot_tr), "renderer": renderers[0]})
+    if not slots:
+        raise ClothesModError("B/1..B/5 下均未找到网格 Renderer")
+    return slots
+
+
 def _save_env_bytes(env) -> bytes:
     data = env.file.save(packer="original")
     if isinstance(data, str):
@@ -506,36 +611,92 @@ def build_sb3u_script(
     fbx_file: Path,
     texture_png: Path,
     material_component_index: int,
+    texture_pngs: list[Path] | None = None,
 ) -> str:
-    """按模板生成 SB3U 脚本（供 SB3Utility.ScriptMain 执行）。"""
+    """按模板生成 SB3U 脚本（供 SB3Utility.ScriptMain 执行）。
+
+    传入一个或多个贴图时，分别绑定到 B/1..B/N 的网格与 N 份 AIT cloth 材质。
+    """
+    textures = list(texture_pngs) if texture_pngs else [texture_png]
+    if not 1 <= len(textures) <= MAX_MATERIALS:
+        raise ClothesModError(f"网格/材质数量必须在 1-{MAX_MATERIALS} 之间，实际 {len(textures)} 个")
+    if len(textures) == 1:
+        lines = [
+            "// Auto-generated by HS2 Mod Tool: no-extra-bone single-material clothes mod",
+            f"unityParser0 = OpenUnity3d(path={_sb3_quote(bundle)})",
+            "unityEditor0 = Unity3dEditor(parser=unityParser0)",
+            "virtualAnimator0 = unityEditor0.OpenVirtualAnimator(componentIndex=1)",
+            "animatorEditor0 = AnimatorEditor(parser=virtualAnimator0)",
+            "// remember B/1 before merging the FBX hierarchy (avoid name collisions with bones)",
+            "frameId = animatorEditor0.GetFrameId(\"1\")",
+            f"fbx0 = ImportFbx(path={_sb3_quote(fbx_file)}, averageNormals=True, negateQuaternionFlips=True, forceTypeSampled=True)",
+            "imported0 = ImportedEditor(fbx0)",
+            "// ImportedFrame[0] must be the Armature root of the FBX hierarchy",
+            "armature0 = imported0.Frames[0]",
+            "unityEditor0.BeginTransfer()",
+            "animatorEditor0.MergeFrame(srcFrame=armature0, destParentId=0)",
+            "unityEditor0.EndTransfer()",
+            "// single mesh -> B/1, bound to bones with the same names under the imported Armature",
+            "meshId = animatorEditor0.ReplaceMeshRenderer(mesh=imported0.Meshes[0], frameId=frameId, merge=True, normals=\"Replace\", bones=\"Replace\", targetFullMesh=False)",
+            "// 对齐蒙皮网格与 SkinnedMeshRenderer（修正 FBX 导入后的 BindPose 尺度/朝向，否则换装后不可见）",
+            "animatorEditor0.AlignMeshWithSkinnedMeshRenderer(meshId=meshId)",
+            "// template material 'AIT cloth' (Cabinet.Components is sorted by pathID)",
+            f"animatorEditor0.AddMaterialToEditor(unityEditor0.Parser.Cabinet.Components[{int(material_component_index)}])",
+            "animatorEditor0.SetSubMeshMaterial(meshId=meshId, subMeshId=0, material=0)",
+            f"image0 = ImportTexture(path={_sb3_quote(textures[0])})",
+            "animatorEditor0.AddTexture(image=image0)",
+            f"animatorEditor0.SetMaterialTexture(id=0, index={MAIN_TEX_PROPERTY_INDEX}, editor=unityEditor0, texIndex=0)",
+            "unityEditor0.SaveUnity3d(keepBackup=False, backupExtension=\".unit-y3d\", background=False, clearMainAsset=True, pathIDsMode=-1)",
+            "",
+        ]
+        return "\n".join(lines)
+
+    n = len(textures)
     lines = [
-        "// Auto-generated by HS2 Mod Tool: no-extra-bone single-material clothes mod",
+        f"// Auto-generated by HS2 Mod Tool: no-extra-bone multi-material clothes mod ({n} materials)",
         f"unityParser0 = OpenUnity3d(path={_sb3_quote(bundle)})",
         "unityEditor0 = Unity3dEditor(parser=unityParser0)",
         "virtualAnimator0 = unityEditor0.OpenVirtualAnimator(componentIndex=1)",
         "animatorEditor0 = AnimatorEditor(parser=virtualAnimator0)",
-        "// remember B/1 before merging the FBX hierarchy (avoid name collisions with bones)",
-        "frameId = animatorEditor0.GetFrameId(\"1\")",
+        "// remember B/1..B/N before merging the FBX hierarchy",
+    ]
+    for i in range(1, n + 1):
+        lines.append(f'frameId{i} = animatorEditor0.GetFrameId("{i}")')
+    lines.extend([
         f"fbx0 = ImportFbx(path={_sb3_quote(fbx_file)}, averageNormals=True, negateQuaternionFlips=True, forceTypeSampled=True)",
         "imported0 = ImportedEditor(fbx0)",
-        "// ImportedFrame[0] must be the Armature root of the FBX hierarchy",
         "armature0 = imported0.Frames[0]",
         "unityEditor0.BeginTransfer()",
         "animatorEditor0.MergeFrame(srcFrame=armature0, destParentId=0)",
         "unityEditor0.EndTransfer()",
-        "// single mesh -> B/1, bound to bones with the same names under the imported Armature",
-        "meshId = animatorEditor0.ReplaceMeshRenderer(mesh=imported0.Meshes[0], frameId=frameId, merge=True, normals=\"Replace\", bones=\"Replace\", targetFullMesh=False)",
-        "// 对齐蒙皮网格与 SkinnedMeshRenderer（修正 FBX 导入后的 BindPose 尺度/朝向，否则换装后不可见）",
-        "animatorEditor0.AlignMeshWithSkinnedMeshRenderer(meshId=meshId)",
-        "// template material 'AIT cloth' (Cabinet.Components is sorted by pathID)",
-        f"animatorEditor0.AddMaterialToEditor(unityEditor0.Parser.Cabinet.Components[{int(material_component_index)}])",
-        "animatorEditor0.SetSubMeshMaterial(meshId=meshId, subMeshId=0, material=0)",
-        f"image0 = ImportTexture(path={_sb3_quote(texture_png)})",
-        "animatorEditor0.AddTexture(image=image0)",
-        f"animatorEditor0.SetMaterialTexture(id=0, index={MAIN_TEX_PROPERTY_INDEX}, editor=unityEditor0, texIndex=0)",
+    ])
+    for i in range(1, n + 1):
+        lines.append(
+            f'meshId{i} = animatorEditor0.ReplaceMeshRenderer(mesh=imported0.Meshes[{i - 1}], '
+            f'frameId=frameId{i}, merge=True, normals="Replace", bones="Replace", targetFullMesh=False)'
+        )
+    for i in range(1, n + 1):
+        lines.append(f"animatorEditor0.AlignMeshWithSkinnedMeshRenderer(meshId=meshId{i})")
+    lines.append(
+        f"animatorEditor0.AddMaterialToEditor(unityEditor0.Parser.Cabinet.Components[{int(material_component_index)}])"
+    )
+    for i in range(1, n):
+        lines.append(f"mat{i} = animatorEditor0.CopyMaterial(0)")
+        lines.append(f'animatorEditor0.SetMaterialName(id={i}, name="{MATERIAL_NAME}_{i}")')
+    for i in range(1, n + 1):
+        lines.append(f"animatorEditor0.SetSubMeshMaterial(meshId=meshId{i}, subMeshId=0, material={i - 1})")
+    for i in range(1, n + 1):
+        lines.append(f"image{i} = ImportTexture(path={_sb3_quote(textures[i - 1])})")
+        lines.append(f"animatorEditor0.AddTexture(image=image{i})")
+    for i in range(1, n + 1):
+        lines.append(
+            f"animatorEditor0.SetMaterialTexture(id={i - 1}, index={MAIN_TEX_PROPERTY_INDEX}, "
+            f"editor=unityEditor0, texIndex={i - 1})"
+        )
+    lines.extend([
         "unityEditor0.SaveUnity3d(keepBackup=False, backupExtension=\".unit-y3d\", background=False, clearMainAsset=True, pathIDsMode=-1)",
         "",
-    ]
+    ])
     return "\n".join(lines)
 
 
@@ -593,6 +754,57 @@ def _run_sb3u(
             _emit(log, lines, "info", f"  SB3U: {row}")
     _emit(log, lines, "info", f"SB3U 导入并保存完成（{elapsed:.1f}s）")
     return combined
+
+
+def probe_fbx_import(sb3u_exe: Path, fbx_file: Path, work_dir: Path, timeout: int = 180) -> dict[str, Any]:
+    """只读探测 FBX：返回 SB3U ImportedEditor 的网格数、每网格子网格数与材质名列表。"""
+    shell = shutil.which("powershell.exe") or shutil.which("powershell")
+    if not shell:
+        raise ClothesModError("找不到 Windows PowerShell（powershell.exe），SB3U 探测需要它")
+    helper = app_root() / "sb3u" / "probe_fbx.ps1"
+    if not helper.is_file():
+        raise ClothesModError(f"缺少 FBX 探测脚本：{helper}")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    probe_script = work_dir / "fbx_probe.txt"
+    probe_script.write_text(
+        f"fbx0 = ImportFbx(path={_sb3_quote(fbx_file)}, averageNormals=True, "
+        "negateQuaternionFlips=True, forceTypeSampled=True)\n"
+        "imported0 = ImportedEditor(fbx0)\n",
+        encoding="utf-8-sig",
+    )
+    cmd = [
+        shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        "-File", str(helper), "-ScriptPath", str(probe_script), "-ExePath", str(sb3u_exe),
+    ]
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=timeout, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        raise ClothesModError(f"SB3U 探测 FBX 超时（{timeout} 秒）") from exc
+    out = _decode_output(proc.stdout or b"").strip()
+    err = _decode_output(proc.stderr or b"").strip()
+    payload = None
+    for row in reversed(out.splitlines()):
+        row = row.strip()
+        if row.startswith("{"):
+            try:
+                payload = json.loads(row)
+                break
+            except Exception:
+                continue
+    if proc.returncode != 0 or payload is None:
+        tail = (err or out or f"exit code {proc.returncode}")[-2000:]
+        raise ClothesModError(f"SB3U 探测 FBX 失败：{tail}")
+    meshes = payload.get("meshes") or []
+    if not isinstance(meshes, list) or not meshes:
+        raise ClothesModError("FBX 中未找到 ImportedMesh（需含至少一个网格）")
+    return {
+        "frames": int(payload.get("frames") or 0),
+        "meshes": meshes,
+        "materials": list(payload.get("materials") or []),
+    }
 
 
 def _read_text(path: Path) -> str:
@@ -668,17 +880,11 @@ def _reattach_cmpclothes(bundle: Path, work_dir: Path, mod_name: str,
     root_tr = h["go_transform"].get(root_go_pid)
     if root_tr is None:
         raise ClothesModError("SB3U 保存后找不到根对象的 Transform")
-    b_tr = _child_tr(h, root_tr, "B")
-    b1_tr = _child_tr(h, b_tr, "1") if b_tr is not None else None
-    if b1_tr is None:
-        raise ClothesModError("SB3U 保存后找不到 B/1/ 节点")
     armature_tr = _child_tr(h, root_tr, "Armature")
     if armature_tr is None:
         raise ClothesModError("SB3U 保存后根对象下未找到 Armature：请确认 FBX 的 ImportedFrame 首项为 Armature")
-    renderers = [o for o in _component_objects(sf, h["tr_go"][b1_tr]) if o.class_id in RENDERER_CLASS_IDS]
-    if len(renderers) != 1:
-        raise ClothesModError(f"B/1/ 下应有 1 个 MeshRenderer/SkinnedMeshRenderer，实际 {len(renderers)} 个")
-    renderer = renderers[0]
+    slots = _b_renderer_slots(sf, h, root_tr)
+    renderers = [slot["renderer"] for slot in slots]
 
     type_obj = None
     for t in sf.types:
@@ -769,7 +975,7 @@ def _reattach_cmpclothes(bundle: Path, work_dir: Path, mod_name: str,
     mb_obj, mb_tt = _find_cmpclothes(sf)
     if mb_obj is None or mb_tt is None:
         raise ClothesModError("挂回后未能找到 CmpClothes 组件")
-    mb_tt["rendCheckVisible"] = [{"m_FileID": 0, "m_PathID": int(renderer.path_id)}]
+    mb_tt["rendCheckVisible"] = [{"m_FileID": 0, "m_PathID": int(r.path_id)} for r in renderers]
     # 正常显示的 mod 中 rendNormal01 为空数组；模板里的 [空引用,空引用,空引用] 会让 CmpClothes
     # 遍历时碰到 null 渲染器，导致换装后不显示，故这里清空。
     mb_tt["rendNormal01"] = []
@@ -781,13 +987,16 @@ def _reattach_cmpclothes(bundle: Path, work_dir: Path, mod_name: str,
     _write_bundle_bytes(bundle, data)
     return {
         "mb_path_id": int(mb_obj.path_id),
-        "renderer_pid": int(renderer.path_id),
-        "renderer_type": str(renderer.type.name),
+        "renderer_pid": int(renderers[0].path_id),
+        "renderer_pids": [int(r.path_id) for r in renderers],
+        "renderer_type": str(renderers[0].type.name),
+        "renderer_count": len(renderers),
         "root_go": root_go_pid,
     }
 
 
 def _verify_bundle(bundle: Path, mod_name: str) -> dict[str, Any]:
+    """回读校验：1-5 个网格/材质/贴图与 B/1..B/N、rendCheckVisible 一一对应。"""
     UnityPy, _Image = _require_unitypy()
     env = UnityPy.load(str(bundle))
     try:
@@ -816,77 +1025,135 @@ def _verify_bundle(bundle: Path, mod_name: str) -> dict[str, Any]:
             raise ClothesModError("找不到根对象的 Transform")
         root_name = h["go_names"].get(root_go_pid, "")
         root_children = sorted(_tr_name(h, c) for c in h["tr_children"].get(root_tr, []))
-        b_tr = _child_tr(h, root_tr, "B")
-        b1_tr = _child_tr(h, b_tr, "1") if b_tr is not None else None
-        if b1_tr is None:
-            raise ClothesModError("找不到 B/1/ 节点")
         armature_tr = _child_tr(h, root_tr, "Armature")
         if armature_tr is None or not h["tr_children"].get(armature_tr):
             raise ClothesModError("根对象下缺少带骨骼的 Armature 层级")
 
-        renderers = [o for o in _component_objects(sf, h["tr_go"][b1_tr]) if o.class_id in RENDERER_CLASS_IDS]
-        if len(renderers) != 1:
-            raise ClothesModError(f"B/1/ 下应有 1 个 Renderer，实际 {len(renderers)} 个")
-        renderer = renderers[0]
-        rtt = renderer.read_typetree()
-        mesh_pid = (rtt.get("m_Mesh") or {}).get("m_PathID", 0)
-        mesh_obj = sf.objects.get(mesh_pid)
-        if mesh_obj is None:
-            raise ClothesModError("B/1/ 的 Renderer 没有有效 Mesh")
-        mtt = mesh_obj.read_typetree()
-        vertex_count = int(((mtt.get("m_VertexData") or {}).get("m_VertexCount")) or 0)
-        submesh_count = len(mtt.get("m_SubMeshes", []) or [])
-        mesh_name = str(mtt.get("m_Name", "") or "")
-        mats = rtt.get("m_Materials", []) or []
-        if len(mats) != 1:
-            raise ClothesModError(f"B/1/ 的网格应只挂 1 个材质（单材质），实际 {len(mats)} 个")
-        mat_pid = (mats[0] or {}).get("m_PathID", 0)
-        mat_obj = sf.objects.get(mat_pid)
-        if mat_obj is None or mat_obj.class_id != CLASS_MATERIAL:
-            raise ClothesModError("Renderer 的材质引用无效")
-        mat_tt = mat_obj.read_typetree()
-        mat_name = str(mat_tt.get("m_Name", "") or "")
-        if mat_name.strip().lower() != MATERIAL_NAME.lower():
-            raise ClothesModError(f"网格材质应为 {MATERIAL_NAME}，实际为 {mat_name}")
-        main_tex_pid = 0
-        for pair in mat_tt.get("m_SavedProperties", {}).get("m_TexEnvs", []) or []:
-            if pair and str(pair[0]).lower() == "_maintex":
-                main_tex_pid = (pair[1].get("m_Texture") or {}).get("m_PathID", 0)
-                break
-        tex_obj = sf.objects.get(main_tex_pid)
-        if tex_obj is None or tex_obj.class_id != CLASS_TEXTURE2D:
-            raise ClothesModError("AIT cloth 材质的 mainTex(_MainTex) 未指向导入的贴图")
-        ttt = tex_obj.read_typetree()
-        tex_name = str(ttt.get("m_Name", "") or "")
-        tex_w = int(ttt.get("m_Width", 0) or 0)
-        tex_h = int(ttt.get("m_Height", 0) or 0)
-        expected_tex_name = f"{mod_name}_tex"
-        if tex_name != expected_tex_name:
-            raise ClothesModError(f"导入贴图名称应为 {expected_tex_name}，实际为 {tex_name}")
-        if tex_w <= 0 or tex_h <= 0:
-            raise ClothesModError("导入贴图尺寸无效")
+        slots = _b_renderer_slots(sf, h, root_tr)
+        n = len(slots)
+        renderers: list[dict[str, Any]] = []
+        meshes: list[dict[str, Any]] = []
+        materials: list[dict[str, Any]] = []
+        textures: list[dict[str, Any]] = []
+        seen_mesh: set[int] = set()
+        seen_mat: set[int] = set()
+        seen_tex: set[int] = set()
+        for slot in slots:
+            idx = int(slot["index"])
+            renderer = slot["renderer"]
+            if renderer.class_id != SKINNED_MESH_RENDERER:
+                raise ClothesModError(f"B/{idx}/ 的 Renderer 应为 SkinnedMeshRenderer（无额外骨骼衣物）")
+            rtt = renderer.read_typetree()
+            mesh_pid = int((rtt.get("m_Mesh") or {}).get("m_PathID", 0) or 0)
+            mesh_obj = sf.objects.get(mesh_pid)
+            if mesh_obj is None or mesh_obj.class_id != CLASS_MESH:
+                raise ClothesModError(f"B/{idx}/ 的 Renderer 没有有效 Mesh")
+            if mesh_pid in seen_mesh:
+                raise ClothesModError(f"多个网格槽位引用了同一个 Mesh（B/{idx}）")
+            seen_mesh.add(mesh_pid)
+            mtt = mesh_obj.read_typetree()
+            vertex_count = int(((mtt.get("m_VertexData") or {}).get("m_VertexCount")) or 0)
+            if vertex_count <= 0:
+                raise ClothesModError(f"B/{idx}/ 的 Mesh 顶点数为 0")
+            submesh_count = len(mtt.get("m_SubMeshes", []) or [])
+            if submesh_count != 1:
+                raise ClothesModError(
+                    f"B/{idx}/ 的 Mesh 应含 1 个子网格（一个网格只对应一个材质），实际 {submesh_count} 个"
+                )
+            mesh_name = str(mtt.get("m_Name", "") or "")
 
-        bones = rtt.get("m_Bones", []) or []
-        root_bone_pid = (rtt.get("m_RootBone") or {}).get("m_PathID", 0)
-        if renderer.class_id != SKINNED_MESH_RENDERER or not bones:
-            raise ClothesModError("B/1/ 未生成带骨骼的 SkinnedMeshRenderer（请检查 FBX 权重与 Armature 骨骼名）")
-        if root_bone_pid != armature_tr:
-            raise ClothesModError("SkinnedMeshRenderer 的 RootBone 不是导入的 Armature")
+            mats = rtt.get("m_Materials", []) or []
+            if len(mats) != 1:
+                raise ClothesModError(f"B/{idx}/ 的网格应只挂 1 个材质，实际 {len(mats)} 个")
+            mat_pid = int((mats[0] or {}).get("m_PathID", 0) or 0)
+            mat_obj = sf.objects.get(mat_pid)
+            if mat_obj is None or mat_obj.class_id != CLASS_MATERIAL:
+                raise ClothesModError(f"B/{idx}/ 的 Renderer 材质引用无效")
+            if mat_pid in seen_mat:
+                raise ClothesModError(f"多个网格槽位引用了同一个材质（B/{idx}）：每个网格应使用独立的 AIT cloth 材质")
+            seen_mat.add(mat_pid)
+            mat_tt = mat_obj.read_typetree()
+            mat_name = str(mat_tt.get("m_Name", "") or "")
+            if not mat_name.strip().lower().startswith(MATERIAL_NAME.lower()):
+                raise ClothesModError(f"B/{idx}/ 的网格材质应为 {MATERIAL_NAME} 或其复制材质，实际为 {mat_name}")
+
+            main_tex_pid = 0
+            for pair in mat_tt.get("m_SavedProperties", {}).get("m_TexEnvs", []) or []:
+                if pair and str(pair[0]).lower() == "_maintex":
+                    main_tex_pid = int((pair[1].get("m_Texture") or {}).get("m_PathID", 0) or 0)
+                    break
+            tex_obj = sf.objects.get(main_tex_pid)
+            if tex_obj is None or tex_obj.class_id != CLASS_TEXTURE2D:
+                raise ClothesModError(f"B/{idx}/ 的 {mat_name} 材质 mainTex(_MainTex) 未指向导入的贴图")
+            if main_tex_pid in seen_tex:
+                raise ClothesModError(f"多个材质引用了同一个 Texture2D（B/{idx}）：每个材质应有各自导入的贴图")
+            seen_tex.add(main_tex_pid)
+            ttt = tex_obj.read_typetree()
+            tex_name = str(ttt.get("m_Name", "") or "")
+            tex_w = int(ttt.get("m_Width", 0) or 0)
+            tex_h = int(ttt.get("m_Height", 0) or 0)
+            expected_tex_name = f"{mod_name}_tex" if n == 1 else f"{mod_name}_tex{idx}"
+            if tex_name != expected_tex_name:
+                raise ClothesModError(
+                    f"B/{idx}/ 导入贴图名称应为 {expected_tex_name}，实际为 {tex_name}"
+                )
+            if tex_w <= 0 or tex_h <= 0:
+                raise ClothesModError(f"B/{idx}/ 导入贴图尺寸无效")
+
+            bones = rtt.get("m_Bones", []) or []
+            root_bone_pid = int((rtt.get("m_RootBone") or {}).get("m_PathID", 0) or 0)
+            if not bones:
+                raise ClothesModError(f"B/{idx}/ 未生成带骨骼的 SkinnedMeshRenderer（请检查 FBX 权重与 Armature 骨骼名）")
+            if root_bone_pid != armature_tr:
+                raise ClothesModError(f"B/{idx}/ SkinnedMeshRenderer 的 RootBone 不是导入的 Armature")
+            bindposes = mtt.get("m_BindPose", []) or []
+            if not bindposes or len(bindposes) != len(bones):
+                raise ClothesModError(
+                    f"B/{idx}/ BindPose 数量异常：{len(bindposes)}（骨骼 {len(bones)}）"
+                )
+
+            renderers.append({
+                "slot": idx,
+                "path_id": int(renderer.path_id),
+                "type": str(renderer.type.name),
+                "bones": len(bones),
+                "root_bone": root_bone_pid,
+            })
+            meshes.append({
+                "slot": idx,
+                "path_id": mesh_pid,
+                "name": mesh_name,
+                "vertices": vertex_count,
+                "submeshes": submesh_count,
+            })
+            materials.append({"slot": idx, "path_id": mat_pid, "name": mat_name})
+            textures.append({
+                "slot": idx, "path_id": main_tex_pid, "name": tex_name,
+                "width": tex_w, "height": tex_h,
+            })
+
+        if counts.get("SkinnedMeshRenderer", 0) != n or counts.get("Mesh", 0) != n:
+            raise ClothesModError(f"网格/Renderer 数量异常：应为 {n} 套，实际 {counts}")
+        if counts.get("MeshRenderer", 0):
+            raise ClothesModError("bundle 中不应包含非蒙皮 MeshRenderer")
+        if counts.get("Material", 0) != n or counts.get("Texture2D", 0) != n:
+            raise ClothesModError(f"材质/贴图数量异常：应为 {n} 套，实际 {counts}")
 
         mb_obj, mb_tt = _find_cmpclothes(sf)
         if mb_obj is None or mb_tt is None:
             raise ClothesModError("找不到 CmpClothes 组件")
         rcv = mb_tt.get("rendCheckVisible", []) or []
-        rcv_pids = [(r or {}).get("m_PathID", 0) for r in rcv]
-        if rcv_pids != [int(renderer.path_id)]:
-            raise ClothesModError(f"rendCheckVisible 未指向 B/1 的 Renderer：{rcv_pids}")
+        rcv_pids = [int((r or {}).get("m_PathID", 0) or 0) for r in rcv]
+        expected_rcv = [int(r["path_id"]) for r in renderers]
+        if rcv_pids != expected_rcv:
+            raise ClothesModError(
+                f"rendCheckVisible 应与 B/1..B/{n} 的 Renderer 一一对应："
+                f"期望 {expected_rcv}，实际 {rcv_pids}"
+            )
         if (mb_tt.get("m_GameObject") or {}).get("m_PathID", 0) != root_go_pid:
             raise ClothesModError("CmpClothes 未挂在根 GameObject 上")
         if mb_tt.get("rendNormal01"):
             raise ClothesModError("rendNormal01 应为空数组（空引用占位会导致服装不显示）")
-        bindposes = mtt.get("m_BindPose", []) or []
-        if not bindposes or len(bindposes) != len(bones):
-            raise ClothesModError(f"BindPose 数量异常：{len(bindposes)}（骨骼 {len(bones)}）")
 
         # AssetBundle 预加载表与容器校验：MB / MonoScript 必须在主 GameObject 的预加载范围内，
         # 且容器不能出现同名条目（否则 LoadAsset 可能取到贴图而非 prefab）。
@@ -921,10 +1188,6 @@ def _verify_bundle(bundle: Path, mod_name: str) -> dict[str, Any]:
         if missing_scripts:
             raise ClothesModError(f"AssetBundle 预加载表缺少 MonoScript（脚本缺失）：{missing_scripts}")
 
-        if counts.get("SkinnedMeshRenderer", 0) != 1 or counts.get("Mesh", 0) != 1:
-            raise ClothesModError(f"网格/Renderer 数量异常：{counts}")
-        if counts.get("Material", 0) != 1 or counts.get("Texture2D", 0) != 1:
-            raise ClothesModError(f"材质/贴图数量异常：{counts}")
         if not ab_name:
             raise ClothesModError("AssetBundle 的 m_Name 为空")
         if root_name != mod_name:
@@ -936,19 +1199,18 @@ def _verify_bundle(bundle: Path, mod_name: str) -> dict[str, Any]:
             "root_children": root_children,
             "armature_frame": int(armature_tr),
             "armature_bones_rooted": int(h["tr_go"].get(armature_tr, 0)),
-            "renderer": {
-                "path_id": int(renderer.path_id),
-                "type": str(renderer.type.name),
-                "bones": len(bones),
-                "root_bone": int(root_bone_pid),
-            },
-            "mesh": {
-                "path_id": int(mesh_pid), "name": mesh_name, "vertices": vertex_count,
-                "submeshes": submesh_count,
-            },
-            "material": {"path_id": int(mat_pid), "name": mat_name},
-            "texture": {"path_id": int(main_tex_pid), "name": tex_name,
-                        "width": tex_w, "height": tex_h},
+            # 兼容单材质调用方：renderer/mesh/material/texture 为首个槽位（单材质即唯一槽位）
+            "renderer": renderers[0],
+            "mesh": meshes[0],
+            "material": materials[0],
+            "texture": textures[0],
+            "renderers": renderers,
+            "meshes": meshes,
+            "materials": materials,
+            "textures": textures,
+            "mesh_count": n,
+            "material_count": n,
+            "texture_count": n,
             "cmpclothes": {"path_id": int(mb_obj.path_id),
                            "rendCheckVisible": rcv_pids,
                            "rendNormal01": [(r or {}).get("m_PathID", 0)
@@ -962,7 +1224,6 @@ def _verify_bundle(bundle: Path, mod_name: str) -> dict[str, Any]:
     finally:
         del env
         gc.collect()
-
 
 def _build_zipmod(stage: Path, mod_name: str) -> tuple[Path, list[str]]:
     zip_path = stage / f"{mod_name}.zipmod"
@@ -1001,7 +1262,7 @@ def _remove_tree(path: Path) -> None:
 
 
 def generate_clothes_mod(task: ClothesModTask, log: LogFn | None = None) -> ClothesModResult:
-    """生成无额外骨骼单材质衣物 mod；失败时不改动已存在的输出目录。"""
+    """生成无额外骨骼多材质衣物 mod（最多 5 个材质，兼容单材质）；失败时不改动已存在的输出目录。"""
     lines: list[tuple[str, str]] = []
     result = ClothesModResult(ok=False, lines=lines)
 
@@ -1019,7 +1280,7 @@ def generate_clothes_mod(task: ClothesModTask, log: LogFn | None = None) -> Clot
         while stage.exists():
             stage = output.parent / f".{output.name}.clothes_stage_{uuid.uuid4().hex[:10]}"
 
-        emit("info", f"开始生成无额外骨骼单材质衣物 mod：{mod_name}")
+        emit("info", f"开始生成无额外骨骼多材质衣物 mod（最多 {MAX_MATERIALS} 个材质）：{mod_name}")
         emit("info", f"输出目录：{output}")
         emit("info", "步骤 1/6：复制模板到暂存目录")
         shutil.copytree(cfg["template"], stage)
@@ -1067,30 +1328,78 @@ def generate_clothes_mod(task: ClothesModTask, log: LogFn | None = None) -> Clot
             except blend_extract.BlendExtractError as exc:
                 raise ClothesModError(f"Blender 提取失败：{exc}") from exc
             fbx_path = Path(blend_report["fbx_file"])
-            texture_input = Path(blend_report["texture_file"])
+            texture_inputs = [
+                Path(item["texture_file"])
+                for item in (blend_report.get("textures") or [])
+                if item.get("texture_file")
+            ]
+            if not texture_inputs:
+                texture_inputs = [Path(blend_report["texture_file"])]
+            extracted_meshes = blend_report.get("meshes") or []
+            mesh_count = len(extracted_meshes) or len(texture_inputs)
+            if len(texture_inputs) != mesh_count:
+                raise ClothesModError(
+                    f"Blender 提取结果不一致：{mesh_count} 个网格、{len(texture_inputs)} 张贴图"
+                )
+            if mesh_count > MAX_MATERIALS:
+                raise ClothesModError(f"衣物材质/网格数量 {mesh_count} 超过最多 {MAX_MATERIALS} 个")
             emit("info", f"  使用提取的 FBX：{fbx_path.name}（{fbx_path.stat().st_size} 字节）；"
-                         f"贴图：{texture_input.name}（来源：{blend_report.get('texture_method')}）")
+                         f"{mesh_count} 个单材质网格、{len(texture_inputs)} 张贴图")
+            for item in (blend_report.get("textures") or []):
+                emit("info", f"    材质 {item.get('material')} → {Path(item['texture_file']).name} "
+                             f"（{item.get('texture_method')}，{item.get('texture_name')}）")
         else:
             fbx_path = cfg["fbx"]
-            texture_input = cfg["texture"]
+            texture_inputs = list(cfg["textures"])
+            probe = probe_fbx_import(cfg["sb3u_exe"], fbx_path, work / "probe")
+            mesh_count = len(probe["meshes"])
+            if mesh_count > MAX_MATERIALS:
+                raise ClothesModError(
+                    f"FBX 含 {mesh_count} 个 ImportedMesh，当前模块最多支持 {MAX_MATERIALS} 个材质/网格"
+                )
+            for mesh_info in probe["meshes"]:
+                if int(mesh_info.get("submeshes") or 0) != 1:
+                    raise ClothesModError(
+                        f"FBX 的 ImportedMesh {mesh_info.get('name')!r} 含 "
+                        f"{mesh_info.get('submeshes')} 个子网格；每个 ImportedMesh 须只使用 1 个材质，"
+                        "请先在 Blender 中按材质拆分再导出"
+                    )
+            if len(texture_inputs) == 1:
+                texture_inputs = texture_inputs * mesh_count
+            elif len(texture_inputs) != mesh_count:
+                raise ClothesModError(
+                    f"FBX 有 {mesh_count} 个单材质网格，但提供了 {len(texture_inputs)} 张贴图；"
+                    "请按 ImportedMesh 顺序为每个网格提供一张贴图（或只提供 1 张供所有网格复用）"
+                )
+            emit("info", f"  FBX 导入探测：{mesh_count} 个单材质网格；按顺序对应 {len(texture_inputs)} 张贴图")
 
         # 预览图：用户提供则转换；Blender 模式下留空则用提取的贴图生成缩略预览
         if cfg.get("preview") is not None:
             _save_image_as_png(cfg["preview"], preview_dst)
         else:
-            _save_texture_preview(texture_input, preview_dst, max_side=512)
+            _save_texture_preview(texture_inputs[0], preview_dst, max_side=512)
 
         # 贴图资源名不能与主 GameObject 同名，否则 AssetBundle 容器会出现同名条目
-        tex_png = work / f"{mod_name}_tex.png"
-        tex_size = _save_image_as_png(texture_input, tex_png)
+        tex_pngs: list[Path] = []
+        tex_sizes: list[tuple[int, int]] = []
+        for index, texture_input in enumerate(texture_inputs, 1):
+            tex_png = work / (f"{mod_name}_tex.png" if len(texture_inputs) == 1 else f"{mod_name}_tex{index}.png")
+            tex_sizes.append(_save_image_as_png(texture_input, tex_png))
+            tex_pngs.append(tex_png)
 
         emit("info", "步骤 3/6：UnityPy 暂存 CmpClothes 供 SB3U 导入（SB3U 无法解析该模板脚本）")
         meta = _prepare_for_sb3u(bundle, mod_name, work)
         emit("info", f"  根 GameObject 名称 -> {mod_name}；AssetBundle 内部名保持模板值；"
                      f"AIT cloth 在 SB3U 组件表中的索引 = {meta['material_component_index']}")
 
-        emit("info", "步骤 4/6：生成并执行 SB3U 脚本（Armature 骨骼、单网格 -> B/1/、AIT cloth 材质与 mainTex）")
-        script_text = build_sb3u_script(bundle, fbx_path, tex_png, int(meta["material_component_index"]))
+        emit("info", f"步骤 4/6：生成并执行 SB3U 脚本（Armature 骨骼、{len(tex_pngs)} 个网格 -> B/1..B/{len(tex_pngs)}、"
+                     "对应数量的 AIT cloth 材质与 mainTex）")
+        if len(tex_pngs) == 1:
+            script_text = build_sb3u_script(bundle, fbx_path, tex_pngs[0], int(meta["material_component_index"]))
+        else:
+            script_text = build_sb3u_script(
+                bundle, fbx_path, tex_pngs[0], int(meta["material_component_index"]), texture_pngs=tex_pngs
+            )
         script_path = work / "sb3u_script.txt"
         script_path.write_text(script_text, encoding="utf-8-sig")
         emit("info", "生成的 SB3U 脚本：\n" + script_text.rstrip())
@@ -1101,15 +1410,22 @@ def generate_clothes_mod(task: ClothesModTask, log: LogFn | None = None) -> Clot
         emit("info", "步骤 5/6：UnityPy 挂回 CmpClothes，设置 rendCheckVisible，恢复名称并回读校验")
         _reattach_cmpclothes(bundle, work, mod_name, log, lines)
         report = _verify_bundle(bundle, mod_name)
-        if (report["texture"]["width"], report["texture"]["height"]) != tex_size:
+        if report["mesh_count"] != len(texture_inputs):
             raise ClothesModError(
-                f"导入贴图尺寸不一致：期望 {tex_size[0]}x{tex_size[1]}，"
-                f"实际 {report['texture']['width']}x{report['texture']['height']}"
+                f"导入网格数与贴图数不一致：包内 {report['mesh_count']} 个网格，准备贴图 {len(texture_inputs)} 张"
             )
+        for index, (entry, expected_size) in enumerate(zip(report["textures"], tex_sizes), 1):
+            actual_size = (entry["width"], entry["height"])
+            if actual_size != expected_size:
+                raise ClothesModError(
+                    f"B/{index} 导入贴图尺寸不一致：期望 {expected_size[0]}x{expected_size[1]}，"
+                    f"实际 {actual_size[0]}x{actual_size[1]}"
+                )
         _verify_text_files(stage, mod_name, int(cfg["mod_type"]))
         _verify_preview(stage, mod_name)
-        emit("ok", "  回读校验通过：AB/根名称、Armature、B/1 蒙皮网格、AIT cloth mainTex、"
-                   f"rendCheckVisible 均正确（骨骼 {report['renderer']['bones']} 根，贴图 {tex_size[0]}x{tex_size[1]}）")
+        emit("ok", f"  回读校验通过：AB/根名称、Armature、B/1..B/{report['mesh_count']} 蒙皮网格、"
+                   f"{report['material_count']} 份 AIT cloth 材质与各自 mainTex、rendCheckVisible "
+                   f"{report['material_count']} 个引用均正确")
         # 中间脚本/暂存组件不进入最终输出目录
         shutil.rmtree(work, ignore_errors=True)
 
@@ -1132,6 +1448,7 @@ def generate_clothes_mod(task: ClothesModTask, log: LogFn | None = None) -> Clot
         report["sb3u_script"] = script_text
         report["template_meta"] = meta
         report["fbx_input"] = str(fbx_path)
+        report["texture_inputs"] = [str(p) for p in texture_inputs]
         if blend_report is not None:
             report["blender_extract"] = blend_report
         report["preview"] = str(output / "abdata" / "chara" / f"{mod_name}.png")

@@ -433,10 +433,11 @@ class HomePage(QWidget):
             "进入贴图替换 →", 4,
         ), 1, 1)
         cards.addWidget(self._card(
-            "👗", "衣物 Mod 生成（无额外骨骼/单材质）",
-            "复制衣服 mod 模板并复用模板填写：写入预览图，用 UnityPy + SB3U 导入 FBX 的 Armature 骨骼与单个网格到 B/1/，"
-            "设置 AIT cloth 的 mainTex 与 CmpClothes.rendCheckVisible，校验后打包为仅存储的 .zipmod。",
-            "输入 mod 名、空输出目录、预览图、FBX、贴图；SB3U 工具地址在设置中保存。先在暂存目录生成，校验通过才移入输出目录。",
+            "👗", "衣物 Mod 生成（无额外骨骼/多材质）",
+            "复制衣服 mod 模板并复用模板填写：写入预览图，用 UnityPy + SB3U 导入 FBX 的 Armature 骨骼与 1-5 个单材质网格到 B/1、B/2…，"
+            "复制 AIT cloth 并为每个网格绑定各自 mainTex，设置 CmpClothes.rendCheckVisible 数组；校验后打包为仅存储的 .zipmod（兼容单材质）。",
+            "输入 mod 名、空输出目录、预览图；来源可选 FBX + 1-5 张贴图，或 .blend + 衣物名称自动提取。路径支持 / 与 \\；"
+            "SB3U 工具地址在设置中保存；先在暂存目录生成，校验通过才移入输出目录。",
             "进入衣物 Mod 生成 →", 5,
         ), 2, 0)
         root.addLayout(cards, 0)
@@ -480,7 +481,7 @@ class MainWindow(QMainWindow):
         self._add_action(tool_menu, "Blender 蒙皮预处理", lambda: self.show_page(self.PAGE_SKIN))
         self._add_action(tool_menu, "权重处理（普通/高跟鞋）", lambda: self.show_page(self.PAGE_WEIGHT))
         self._add_action(tool_menu, "贴图替换（Unity3D）", lambda: self.show_page(self.PAGE_TEXTURE))
-        self._add_action(tool_menu, "衣物 Mod 生成（无额外骨骼/单材质）", lambda: self.show_page(self.PAGE_CLOTHES))
+        self._add_action(tool_menu, "衣物 Mod 生成（无额外骨骼/多材质）", lambda: self.show_page(self.PAGE_CLOTHES))
         tool_menu.addSeparator()
         self._add_action(tool_menu, "SB3U 工具地址设置...", self.open_sb3u_settings)
         self._add_action(tool_menu, "创建示例模板...", self.create_sample)
@@ -622,11 +623,13 @@ class MainWindow(QMainWindow):
             "   完成后点“把三个角度填入模板参数”即可联动高跟鞋模板填写。\n"
             "4. 贴图替换（Unity3D）：选择 .unity3d 与替换 PNG，可先“检测贴图”选择目标 Texture2D 并设置\n"
             "   mipmap 层数；按 RGBA32 重建贴图、以原始打包设置无损重写，回读校验通过后原子写回，覆盖前可备份。\n\n"
-            "5. 衣物 Mod 生成（无额外骨骼/单材质）：选择空输出目录、mod 名、预览图、FBX、贴图与服装类型，\n"
+            "5. 衣物 Mod 生成（无额外骨骼/多材质，最多 5 个材质，兼容单材质）：选择空输出目录、mod 名、预览图与服装类型，\n"
             "   在“工具 → SB3U 工具地址设置...”中配置 SB3UtilityScript.exe；生成时复制并填写模板、写入预览图，\n"
-            "   用 UnityPy + SB3U 导入 Armature 骨骼与单个网格到 B/1/、设置 AIT cloth mainTex 与\n"
-            "   CmpClothes.rendCheckVisible，回读校验后输出 abdata、manifest.xml 与仅存储的 mod名.zipmod。\n"
-            "   要求 FBX 的 ImportedFrame 首项为 Armature，ImportedMesh 仅一个网格且为单材质；输出目录需为空。\n\n"
+            "   用 UnityPy + SB3U 导入 Armature 骨骼与 1-5 个单材质网格到 B/1、B/2…，复制 AIT cloth 并绑定各自 mainTex，\n"
+            "   把 CmpClothes.rendCheckVisible 设为与全部网格对应的数组；回读校验后输出 abdata、manifest.xml 与仅存储的 mod名.zipmod。\n"
+            "   要求 FBX 的 ImportedFrame 首项为 Armature，每个 ImportedMesh 为单材质（最多 5 个）；输出目录需为空。\n"
+            "   来源可选：直接指定 FBX + 贴图（多张用 ; 按 ImportedMesh 顺序分隔，单张可复用），或 .blend + 衣物名称自动拆分提取。\n"
+            "   所有路径输入支持正斜杠 /、反斜杠 \\、引号和相对路径。\n\n"
             "通用操作：替换 manifest.xml 的 guid/name/author 为 modName；CSV 的 ID 设为日期时间种子随机数，\n"
             "Name/MainData/ThumbTex 设为 modName，MainAB 设为 chara/{modName}.unity3d；重命名 .unity3d 文件。"
         )

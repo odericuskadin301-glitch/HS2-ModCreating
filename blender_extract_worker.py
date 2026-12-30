@@ -1,8 +1,9 @@
-"""在 Blender 后台进程中运行：扫描衣物对象 / 提取单材质衣物的 FBX 与基础颜色贴图。
+"""在 Blender 后台进程中运行：扫描衣物对象 / 提取 1-5 个材质衣物的 FBX 与基础颜色贴图。
 
 由 blend_extract.py 以 ``blender -b <blend> --factory-startup --python 本文件 -- <job.json>`` 启动。
 只读取 .blend（不保存、不改动原工程），按衣物对象名导出选中网格 + 其 Armature 的 FBX，并复制/写出
-该网格实际使用材质的基础颜色贴图。结果 JSON 写到 job 指定的 result_json，供主程序读取。
+该网格实际使用材质的基础颜色贴图。多材质对象会在内存中按材质拆成多个单材质网格（不保存 .blend），
+一起导出到同一个 FBX。结果 JSON 写到 job 指定的 result_json，供主程序读取。
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from pathlib import Path
 import bpy
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".tga", ".bmp", ".webp", ".tif", ".tiff")
+MAX_MATERIALS = 5
 
 
 def _write_result(path: Path, payload: dict) -> None:
@@ -51,7 +53,7 @@ def _used_slots(obj) -> list[dict]:
             mat = obj.material_slots[idx].material
             name = mat.name if mat else None
         result.append({"index": idx, "name": name, "polygons": count})
-    result.sort(key=lambda x: -x["polygons"])
+    result.sort(key=lambda x: (-x["polygons"], x["index"]))
     return result
 
 
@@ -200,13 +202,83 @@ def _export_texture(image, out_dir: Path, stem: str) -> tuple[Path, str, str]:
     return out_path, "saved_by_blender", src_text
 
 
-def _export_fbx(obj, armature, out_path: Path) -> None:
+def _split_by_material(obj, used: list[dict], stem: str):
+    """在内存中复制并按材质拆分对象；不保存 .blend。返回按 used 顺序命名的网格对象。"""
     for other in bpy.context.view_layer.objects:
         try:
             other.select_set(False)
         except Exception:
             pass
-    for target in (obj, armature):
+    dup = obj.copy()
+    dup.data = obj.data.copy()
+    base_name = f"{obj.name}__hs2_split_tmp"
+    dup.name = base_name
+    dup.data.name = base_name
+    for coll in obj.users_collection:
+        coll.objects.link(dup)
+    try:
+        dup.hide_set(False)
+    except Exception:
+        pass
+    dup.hide_viewport = False
+    dup.hide_render = False
+    dup.hide_select = False
+    dup.select_set(True)
+    bpy.context.view_layer.objects.active = dup
+    bpy.ops.object.mode_set(mode="EDIT")
+    try:
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.mesh.separate(type="MATERIAL")
+    finally:
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+    parts = [
+        o for o in bpy.context.view_layer.objects
+        if o.type == "MESH" and o is not obj and (o == dup or o.name.startswith(base_name + "."))
+    ]
+    if len(parts) != len(used):
+        raise RuntimeError(
+            f"按材质拆分 {obj.name!r} 得到 {len(parts)} 个网格，预期 {len(used)} 个；"
+            "请检查对象是否含蒙皮之外的修改器或重复材质"
+        )
+
+    # 通过材质数据块身份和面数匹配拆分后的部件，避免材质重名造成错配
+    ordered = []
+    for entry in used:
+        mat = obj.material_slots[entry["index"]].material
+        matches = []
+        for part in parts:
+            part_used = _used_slots(part)
+            if len(part_used) != 1:
+                continue
+            slot = part_used[0]
+            part_mat = part.material_slots[slot["index"]].material if 0 <= slot["index"] < len(part.material_slots) else None
+            if (mat is not None and part_mat is not None and mat.as_pointer() == part_mat.as_pointer()
+                    and int(slot["polygons"]) == int(entry["polygons"])):
+                matches.append(part)
+        if len(matches) != 1:
+            raise RuntimeError(
+                f"拆分 {obj.name!r} 后无法唯一匹配材质 {entry.get('name')!r}（{entry['polygons']} 面）"
+            )
+        ordered.append(matches[0])
+
+    result = []
+    for index, part in enumerate(ordered, 1):
+        part.name = f"{stem}__mat{index:02d}"
+        part.data.name = part.name
+        result.append(part)
+    return result
+
+
+def _export_fbx(objects, armature, out_path: Path) -> None:
+    if not isinstance(objects, (list, tuple)):
+        objects = [objects]
+    for other in bpy.context.view_layer.objects:
+        try:
+            other.select_set(False)
+        except Exception:
+            pass
+    for target in (*objects, armature):
         try:
             target.hide_set(False)
         except Exception:
@@ -247,22 +319,51 @@ def _extract(job: dict) -> dict:
         raise ValueError(f"衣物对象 {obj.name!r} 没有面数据")
     used = _used_slots(obj)
     used_named = [u for u in used if u["name"]]
-    if len(used) != 1 or len(used_named) != 1:
-        names = [u["name"] or f"<slot {u['index']} 空材质>" for u in used]
+    names = [u["name"] or f"<slot {u['index']} 空材质>" for u in used]
+    if len(used) != len(used_named) or not used:
         raise ValueError(
-            f"衣物 {obj.name!r} 实际使用了 {len(used)} 个材质（{', '.join(names)}，面数 {[u['polygons'] for u in used]}）；"
-            "当前模块生成单材质衣物 mod，请选择只使用 1 个材质的对象（或先在 Blender 中合并/拆分材质）"
+            f"衣物 {obj.name!r} 的实际材质中存在空材质槽（{', '.join(names)}）；"
+            "请先为所有实际使用的材质槽指定材质"
         )
-    mat = obj.material_slots[used[0]["index"]].material
-    if mat is None:
-        raise ValueError(f"衣物 {obj.name!r} 使用的材质槽为空")
+    if len(used) > MAX_MATERIALS:
+        raise ValueError(
+            f"衣物 {obj.name!r} 实际使用了 {len(used)} 个材质（{', '.join(names)}）；"
+            f"当前模块最多支持 {MAX_MATERIALS} 个材质，请先在 Blender 中合并材质后再提取"
+        )
+    materials = []
+    for entry in used:
+        mat = obj.material_slots[entry["index"]].material
+        if mat is None:
+            raise ValueError(f"衣物 {obj.name!r} 的材质槽 {entry['index']} 为空")
+        materials.append(mat)
+
     armature = _get_armature(obj)
     if armature is None:
         raise ValueError(f"衣物 {obj.name!r} 未找到 Armature 修改器或父级 Armature（需带骨骼权重）")
 
-    image, tex_reason = _choose_texture_image(mat)
     stem = _safe_name(obj.name)
-    texture_path, tex_method, tex_source = _export_texture(image, out_dir, stem)
+    if len(used) == 1:
+        parts = [obj]
+    else:
+        parts = _split_by_material(obj, used, stem)
+
+    textures = []
+    for index, (entry, mat) in enumerate(zip(used, materials), 1):
+        try:
+            image, tex_reason = _choose_texture_image(mat)
+        except ValueError as exc:
+            raise ValueError(f"材质 {mat.name!r} 未找到可用的基础颜色贴图：{exc}") from exc
+        tex_stem = stem if len(used) == 1 else f"{stem}__mat{index:02d}"
+        texture_path, tex_method, tex_source = _export_texture(image, out_dir, tex_stem)
+        textures.append({
+            "material": mat.name,
+            "texture_name": image.name,
+            "texture_file": str(texture_path),
+            "texture_source": tex_source,
+            "texture_method": tex_method,
+            "texture_reason": tex_reason,
+            "texture_size": list(image.size) if image.size else None,
+        })
 
     # 检查顶点组与骨架骨骼的对应关系（仅提示，不阻止导出）
     bone_names = {b.name for b in armature.data.bones}
@@ -270,7 +371,22 @@ def _extract(job: dict) -> dict:
     missing_groups = [g for g in vg_names if g not in bone_names]
 
     fbx_path = out_dir / f"{stem}.fbx"
-    _export_fbx(obj, armature, fbx_path)
+    _export_fbx(parts, armature, fbx_path)
+
+    meshes = []
+    for index, (part, entry, tex) in enumerate(zip(parts, used, textures), 1):
+        meshes.append({
+            "index": index,
+            "name": part.name,
+            "material": entry["name"],
+            "polygons": len(part.data.polygons),
+            "vertices": len(part.data.vertices),
+            "texture_file": tex["texture_file"],
+            "texture_name": tex["texture_name"],
+            "texture_method": tex["texture_method"],
+        })
+
+    first = textures[0]
 
     return {
         "ok": True,
@@ -280,14 +396,19 @@ def _extract(job: dict) -> dict:
         "polygons": len(obj.data.polygons),
         "armature": armature.name,
         "armature_bones": len(armature.data.bones),
-        "material": mat.name,
+        "material": materials[0].name,
+        "materials": [m.name for m in materials],
+        "material_count": len(used),
         "materials_used": used,
-        "texture_name": image.name,
-        "texture_file": str(texture_path),
-        "texture_source": tex_source,
-        "texture_method": tex_method,
-        "texture_reason": tex_reason,
-        "texture_size": list(image.size) if image.size else None,
+        "texture_count": len(textures),
+        "textures": textures,
+        "meshes": meshes,
+        "texture_name": first["texture_name"],
+        "texture_file": first["texture_file"],
+        "texture_source": first["texture_source"],
+        "texture_method": first["texture_method"],
+        "texture_reason": first["texture_reason"],
+        "texture_size": first["texture_size"],
         "fbx_file": str(fbx_path),
         "fbx_size": fbx_path.stat().st_size,
         "fbx_scale": "FBX_SCALE_NONE",

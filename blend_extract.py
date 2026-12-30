@@ -46,26 +46,61 @@ def get_extract_worker_path() -> Path:
     )
 
 
+def normalize_input_path(raw: str) -> str:
+    """与衣物模块一致：支持正/反斜杠、引号、环境变量与用户目录。"""
+    text = (raw or "").strip().strip('"').strip("'")
+    if not text:
+        return ""
+    text = os.path.expandvars(text)
+    text = os.path.expanduser(text)
+    if os.name == "nt":
+        text = text.replace("/", "\\")
+    return text
+
+
+def _input_candidates(text: str) -> list[Path]:
+    path = Path(text).expanduser()
+    if path.is_absolute():
+        return [path]
+    here = Path(__file__).resolve().parent
+    bases = [Path.cwd()]
+    base = here
+    for _ in range(7):
+        bases.append(base)
+        if base.parent == base:
+            break
+        base = base.parent
+    out: list[Path] = []
+    seen: set[str] = set()
+    for base in bases:
+        candidate = (base / path).resolve()
+        key = str(candidate).lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(candidate)
+    return out
+
+
 def resolve_blender_exe(blender_exe: str = "") -> Path:
-    raw = (blender_exe or "").strip().strip('"') or blender_skin.find_default_blender()
+    raw = normalize_input_path(blender_exe) or blender_skin.find_default_blender()
     if not raw:
         raise BlendExtractError("找不到 Blender 程序：请在界面中选择 blender.exe")
-    path = Path(raw).expanduser()
-    if not path.is_file():
-        raise BlendExtractError(f"Blender 程序不存在：{path}")
-    return path.resolve()
+    for path in _input_candidates(raw):
+        if path.is_file():
+            return path
+    raise BlendExtractError(f"Blender 程序不存在：{Path(raw).expanduser()}")
 
 
 def resolve_blend_file(blend_file: str) -> Path:
-    raw = (blend_file or "").strip().strip('"')
+    raw = normalize_input_path(blend_file)
     if not raw:
         raise BlendExtractError("请选择 .blend 工程文件")
-    path = Path(raw).expanduser()
-    if not path.is_file():
-        raise BlendExtractError(f"Blender 工程不存在：{path}")
-    if path.suffix.lower() != ".blend":
-        raise BlendExtractError(f"工程文件扩展名应为 .blend：{path}")
-    return path.resolve()
+    for path in _input_candidates(raw):
+        if path.is_file():
+            if path.suffix.lower() != ".blend":
+                raise BlendExtractError(f"工程文件扩展名应为 .blend：{path}")
+            return path
+    raise BlendExtractError(f"Blender 工程不存在：{Path(raw).expanduser()}")
 
 
 def _decode_output(raw: bytes) -> str:
@@ -178,21 +213,55 @@ def extract_garment_fbx_texture(
         raise BlendExtractError("请填写衣物名称（.blend 中的网格对象名）")
     blender = resolve_blender_exe(blender_exe)
     blend = resolve_blend_file(blend_file)
-    out = Path(output_dir).expanduser().resolve()
+    out = Path(normalize_input_path(str(output_dir))).expanduser()
+    if not out.is_absolute():
+        out = Path.cwd() / out
+    out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     job = {"mode": "extract", "garment": name, "output_dir": str(out), "result_json": ""}
     result = _run_worker(blender, blend, job, timeout, log, lines)
     fbx = Path(result.get("fbx_file") or "")
-    texture = Path(result.get("texture_file") or "")
     if not fbx.is_file() or fbx.stat().st_size <= 0:
         raise BlendExtractError(f"Blender 未生成有效的 FBX：{fbx}")
-    if not texture.is_file() or texture.stat().st_size <= 0:
-        raise BlendExtractError(f"Blender 未生成有效的贴图：{texture}")
     result["fbx_file"] = str(fbx.resolve())
-    result["texture_file"] = str(texture.resolve())
+
+    textures = result.get("textures") or []
+    if not textures and result.get("texture_file"):
+        textures = [{
+            "material": result.get("material"),
+            "texture_name": result.get("texture_name"),
+            "texture_file": result.get("texture_file"),
+            "texture_source": result.get("texture_source"),
+            "texture_method": result.get("texture_method"),
+            "texture_reason": result.get("texture_reason"),
+            "texture_size": result.get("texture_size"),
+        }]
+    if not textures:
+        raise BlendExtractError("Blender 未返回材质贴图")
+    if len(textures) > 5:
+        raise BlendExtractError(f"Blender 提取到 {len(textures)} 个材质贴图，超过最多 5 个")
+    for item in textures:
+        texture = Path(item.get("texture_file") or "")
+        if not texture.is_file() or texture.stat().st_size <= 0:
+            raise BlendExtractError(f"Blender 未生成有效的贴图：{texture}")
+        item["texture_file"] = str(texture.resolve())
+    result["textures"] = textures
+    result["texture_file"] = str(textures[0]["texture_file"])
+    result["texture_count"] = len(textures)
+
+    meshes = result.get("meshes") or []
+    result["meshes"] = meshes
+    mesh_count = len(meshes) or len(textures)
+    if mesh_count != len(textures):
+        raise BlendExtractError(f"Blender 提取结果不一致：{mesh_count} 个网格、{len(textures)} 张贴图")
+    materials = result.get("materials") or [item.get("material") for item in textures]
+    result["materials"] = [m for m in materials if m]
+    result["material_count"] = len(textures)
+    result["texture_method"] = textures[0].get("texture_method")
+    result["texture_name"] = textures[0].get("texture_name")
     _emit(
         log, lines, "ok",
-        f"提取完成：对象 {result.get('object')}（{result.get('vertices')} 顶点，材质 {result.get('material')}）"
-        f" → {fbx.name} + {texture.name}（贴图来源：{result.get('texture_method')}）",
+        f"提取完成：对象 {result.get('object')}（{result.get('vertices')} 顶点，{len(textures)} 个材质："
+        f"{'、'.join(result['materials'])}） → {fbx.name} + {len(textures)} 张贴图",
     )
     return result

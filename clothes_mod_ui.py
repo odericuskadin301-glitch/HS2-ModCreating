@@ -1,4 +1,4 @@
-"""无额外骨骼单材质衣物 mod 生成功能页与 SB3U 工具地址设置对话框。"""
+"""无额外骨骼多材质衣物 mod 生成功能页（最多 5 个材质）与 SB3U 工具地址设置对话框。"""
 
 from __future__ import annotations
 
@@ -35,12 +35,13 @@ from style import append_log
 
 def _validate_sb3u_path(path: str) -> str:
     """校验 SB3U 可执行文件路径；返回空串表示有效，否则返回原因。"""
-    text = (path or "").strip().strip('"')
+    text = clothes_mod.normalize_input_path(path)
     if not text:
         return "请选择 SB3UtilityScript.exe（或 SB3UtilityGUI.exe 同目录下的脚本版工具）"
-    exe = Path(text).expanduser()
-    if not exe.is_file():
-        return f"文件不存在：{exe}"
+    try:
+        exe = clothes_mod.resolve_input_file(text, "SB3U 工具")
+    except clothes_mod.ClothesModError as exc:
+        return str(exc)
     base = exe.parent
     if not (base / "SB3Utility.dll").is_file() or not (base / "plugins" / "UnityPlugin.dll").is_file():
         return "该位置缺少 SB3Utility.dll 或 plugins/UnityPlugin.dll，请选择 SB3UtilityGUI 发行包中的工具"
@@ -90,7 +91,8 @@ class Sb3uSettingsDialog(QDialog):
         layout.addWidget(buttons)
 
     def _browse(self) -> None:
-        start = str(Path(self.path_edit.text().strip()).parent) if self.path_edit.text().strip() else ""
+        normalized = clothes_mod.normalize_input_path(self.path_edit.text())
+        start = str(Path(normalized).parent) if normalized else ""
         path, _ = QFileDialog.getOpenFileName(
             self, "选择 SB3UtilityScript.exe", start,
             "SB3U 工具 (SB3UtilityScript.exe SB3UtilityGUI.exe);;可执行文件 (*.exe);;所有文件 (*)",
@@ -106,7 +108,7 @@ class Sb3uSettingsDialog(QDialog):
             QMessageBox.information(self, "自动查找", "未在常见位置找到 SB3UtilityScript.exe，请手动选择。")
 
     def _accept(self) -> None:
-        path = self.path_edit.text().strip()
+        path = clothes_mod.normalize_input_path(self.path_edit.text())
         error = _validate_sb3u_path(path)
         if error:
             QMessageBox.warning(self, "路径无效", error)
@@ -116,7 +118,7 @@ class Sb3uSettingsDialog(QDialog):
 
 
 class ClothesModPage(QWidget):
-    """无额外骨骼单材质衣物 mod 生成页。"""
+    """无额外骨骼多材质衣物 mod 生成页（最多 5 个材质）。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -139,15 +141,16 @@ class ClothesModPage(QWidget):
         root.setContentsMargins(14, 10, 14, 12)
         root.setSpacing(10)
 
-        title = QLabel("无额外骨骼单材质衣物 Mod 生成")
+        title = QLabel("无额外骨骼多材质衣物 Mod 生成（最多 5 个材质）")
         title.setObjectName("pageTitle")
         title.setStyleSheet("font-weight: 700; color: #1d4f9c; padding: 2px 0;")
         root.addWidget(title)
         intro = QLabel(
-            "一键生成无额外骨骼、单材质的衣物 mod：复制「衣服mod模板」并填写 manifest/CSV → 写入预览图 → "
-            "UnityPy + SB3U 导入 FBX 的 Armature 骨骼与单个网格到 B/1/ → 替换 AIT cloth 的 mainTex → "
-            "设置 CmpClothes.rendCheckVisible → 校验并打包为仅存储的 .zipmod。"
-            "也可以选择「从 Blender 工程自动提取」：输入 .blend 与衣物名称，由 Blender 后台导出该衣物的 FBX 与贴图后继续同一流程。"
+            "一键生成无额外骨骼的多材质衣物 mod（最多 5 个材质，兼容单材质）：复制「衣服mod模板」并填写 manifest/CSV → "
+            "写入预览图 → UnityPy + SB3U 导入 FBX 的 Armature 骨骼与 1-5 个单材质网格，依次放到 B/1、B/2… → "
+            "复制 AIT cloth 并为每个网格绑定各自贴图的 mainTex → 设置 CmpClothes.rendCheckVisible 数组与全部网格对应 → "
+            "校验并打包为仅存储的 .zipmod。也可以选择「从 Blender 工程自动提取」：输入 .blend 与衣物名称，"
+            "由 Blender 后台按实际使用的 1-5 个材质拆分网格、导出 FBX 与各材质贴图后继续同一流程。"
         )
         intro.setWordWrap(True)
         intro.setStyleSheet("color: #53657d;")
@@ -177,10 +180,10 @@ class ClothesModPage(QWidget):
         direct_form.setContentsMargins(0, 0, 0, 0)
         direct_form.setSpacing(8)
         self.fbx_edit = QLineEdit()
-        self.fbx_edit.setPlaceholderText("FBX 文件（ImportedFrame 首项须为 Armature；ImportedMesh 仅 1 个网格/单材质）")
+        self.fbx_edit.setPlaceholderText("FBX 文件（ImportedFrame 首项须为 Armature；每个 ImportedMesh 须为单材质，最多 5 个网格）")
         direct_form.addRow("FBX 文件：", self._path_row(self.fbx_edit, "浏览...", self.browse_fbx))
         self.texture_edit = QLineEdit()
-        self.texture_edit.setPlaceholderText("贴图（PNG/JPG 等，写入 AIT cloth 材质的 mainTex）")
+        self.texture_edit.setPlaceholderText("贴图路径（最多 5 张，按 FBX 的 ImportedMesh 顺序用 ; 分隔；只填 1 张时由所有网格复用）")
         direct_form.addRow("贴图：", self._path_row(self.texture_edit, "浏览...", self.browse_texture))
 
         # ---------------- Blender 工程自动提取 ----------------
@@ -211,8 +214,9 @@ class ClothesModPage(QWidget):
         self.blender_edit.setPlaceholderText("blender.exe（用于后台读取 .blend 并导出 FBX/贴图）")
         blend_form.addRow("Blender 程序：", self._path_row(self.blender_edit, "浏览...", self.browse_blender))
         blend_tip = QLabel(
-            "按衣物名称找到网格对象 → 仅使用 1 个材质槽 → 导出该网格 + 其 Armature 的 FBX，"
-            "并复制该材质的基础颜色贴图（如 MMD Base Tex / Principled Base Color 贴图）；原 .blend 只读打开。"
+            "按衣物名称找到网格对象 → 统计实际使用的 1-5 个材质（超过 5 个会提示）→ 在内存中按材质拆成多个单材质网格，"
+            "导出这些网格 + 其 Armature 的 FBX，并复制每个材质的基础颜色贴图"
+            "（如 MMD Base Tex / Principled Base Color 贴图）；原 .blend 只读打开。"
         )
         blend_tip.setObjectName("hintText")
         blend_tip.setWordWrap(True)
@@ -225,7 +229,7 @@ class ClothesModPage(QWidget):
         form.addRow("衣物来源：", self.source_stack)
 
         self.preview_edit = QLineEdit()
-        self.preview_edit.setPlaceholderText("预览图（PNG/JPG 等，自动转为 PNG）→ 输出目录/abdata/chara/mod名.png；Blender 模式留空则自动用提取贴图生成缩略图")
+        self.preview_edit.setPlaceholderText("预览图（PNG/JPG 等，自动转为 PNG）→ 输出目录/abdata/chara/mod名.png；Blender 模式留空则自动用第一张提取贴图生成缩略图")
         form.addRow("预览图：", self._path_row(self.preview_edit, "浏览...", self.browse_preview))
 
         self.type_combo = QComboBox()
@@ -251,8 +255,10 @@ class ClothesModPage(QWidget):
         tip = QLabel(
             "说明：输出目录需为空；生成过程先在输出目录同级的暂存目录完成，全部校验通过后才整体移入并生成 "
             "mod名.zipmod（zip 仅包含 manifest.xml 与 abdata/，ZIP_STORED 仅存储）。"
-            "从 Blender 工程模式：按衣物名称自动提取 FBX 与贴图（衣物对象须只使用 1 个材质槽，否则会提示），"
-            "预览图留空时自动用提取的贴图生成缩略图。"
+            "从 Blender 工程模式：按衣物名称自动按材质拆分并提取 FBX 与贴图，支持 1-5 个实际使用的材质，"
+            "预览图留空时自动用第一张提取贴图生成缩略图。"
+            "直接指定 FBX 模式：多网格 FBX 请按 ImportedMesh 顺序提供贴图（; 分隔）；单张贴图会复用到所有网格。"
+            "所有地址输入兼容 D:/xxx/yyy、D:\\xxx\\yyy、引号和相对路径。"
             "SB3U 工具地址可在上方「设置...」或菜单中修改并记住；模板仅在复制件上修改，原模板保持不变。"
         )
         tip.setObjectName("hintText")
@@ -451,15 +457,27 @@ class ClothesModPage(QWidget):
             self.run_btn.setEnabled(True)
         if result.ok:
             report = result.report or {}
-            renderer = report.get("renderer", {})
-            mesh = report.get("mesh", {})
-            tex = report.get("texture", {})
+            renderers = report.get("renderers") or [report.get("renderer", {})]
+            meshes = report.get("meshes") or [report.get("mesh", {})]
+            materials = report.get("materials") or [report.get("material", {})]
+            textures = report.get("textures") or [report.get("texture", {})]
             be = report.get("blender_extract") or {}
             extract_line = ""
             if be:
                 extract_line = (
-                    f"Blender 提取：{be.get('object')}（材质 {be.get('material')}，"
-                    f"贴图 {be.get('texture_name')}，{be.get('texture_method')}）\n"
+                    f"Blender 提取：{be.get('object')}（{be.get('material_count', len(textures))} 个材质："
+                    f"{'、'.join(be.get('materials') or [str(be.get('material') or '')])}）\n"
+                )
+            slot_lines = []
+            for index in range(len(renderers)):
+                renderer = renderers[index]
+                mesh = meshes[index] if index < len(meshes) else {}
+                material = materials[index] if index < len(materials) else {}
+                tex = textures[index] if index < len(textures) else {}
+                slot_lines.append(
+                    f"B/{index + 1}：{mesh.get('name')}（{mesh.get('vertices')} 顶点，"
+                    f"{mesh.get('submeshes')} 子网格）｜{material.get('name')}｜"
+                    f"贴图 {tex.get('name')} {tex.get('width')}x{tex.get('height')}｜骨骼 {renderer.get('bones')} 根"
                 )
             QMessageBox.information(
                 self, "生成完成",
@@ -467,10 +485,10 @@ class ClothesModPage(QWidget):
                 f"zipmod：{result.zipmod_path}\n"
                 f"{extract_line}"
                 f"AssetBundle 内部名：{report.get('assetbundle_name')}（根 prefab / 文件名使用 mod 名）\n"
-                f"B/1 Renderer：{renderer.get('type')}（骨骼 {renderer.get('bones')} 根）\n"
-                f"网格：{mesh.get('name')}（顶点 {mesh.get('vertices')}，子网格 {mesh.get('submeshes')}）\n"
-                f"材质：{report.get('material', {}).get('name')}；mainTex {tex.get('width')}x{tex.get('height')}\n"
-                f"rendCheckVisible 已指向：{report.get('cmpclothes', {}).get('rendCheckVisible')}",
+                f"网格/材质/贴图数量：{report.get('mesh_count', len(renderers))} / "
+                f"{report.get('material_count', len(materials))} / {report.get('texture_count', len(textures))}\n"
+                + "\n".join(slot_lines)
+                + f"\nrendCheckVisible 已指向：{report.get('cmpclothes', {}).get('rendCheckVisible')}",
             )
         else:
             QMessageBox.critical(self, "生成失败", result.error or "未知错误")

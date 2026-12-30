@@ -14,7 +14,7 @@ HS2 Mod 模板工具 —— 功能详细说明
   3. Blender 蒙皮预处理（SkinTransferPage）：普通模型清姿态 + 直接传人体权重。
   4. 权重处理（WeightPage）：普通模型 + 高跟鞋专用分支，输出三个脚部角度。
   5. 贴图替换（TextureRepackPage）：替换 .unity3d（AssetBundle）内 Texture2D 贴图并无损重写。
-  6. 衣物 Mod 生成（ClothesModPage，见第十节）：无额外骨骼单材质衣物 mod 一键生成。
+  6. 衣物 Mod 生成（ClothesModPage，见第十节）：无额外骨骼多材质衣物 mod 一键生成（最多 5 个材质，兼容单材质）。
 五个功能页均嵌入同一主窗口（QStackedWidget），不再弹出独立对话框；衣物 Mod 页与权重页放在 QScrollArea 中；
 skin_ui.SkinTransferDialog、weight_ui.WeightDialog、texture_ui.TextureRepackDialog
 仅保留为兼容包装。共享样式、彩色日志与字体大小设置见 style.py。
@@ -322,17 +322,20 @@ mobanTool 主程序（普通 Python/PySide6）不能直接 import bpy。因此�
   （纯 Python 测试不依赖 Blender；贴图替换相关测试使用 resource 模板，需要 UnityPy 与 Pillow）；真实 Worker 需本机 Blender。
 
 
-十、无额外骨骼单材质衣物 Mod 生成（新增）
+十、无额外骨骼多材质衣物 Mod 生成（最多 5 个材质，兼容单材质）
 --------------------------------------
 
 功能页：ClothesModPage（clothes_mod_ui.py）；核心：clothes_mod.py（generate_clothes_mod）。
-入口：首页第五张卡片「衣物 Mod 生成」、顶部导航「衣物 Mod 生成」、工具菜单同名项；
+入口：首页第五张卡片「衣物 Mod 生成（无额外骨骼/多材质）」、顶部导航「衣物 Mod 生成」、
+工具菜单「衣物 Mod 生成（无额外骨骼/多材质）」；
 SB3U 地址设置：工具菜单「SB3U 工具地址设置...」或功能页「设置...」按钮（Sb3uSettingsDialog），
 持久化到 QSettings 的 sb3u_path；未保存时自动在 工具软件/SB3Utility*、SB3Utility* 等位置查找。
 
 输入：mod 名称、输出目录（必须为空或不存在）、预览图（Blender 模式下可留空）、服装类型(A1, 240-247)；
-衣物来源二选一：直接指定 FBX+贴图，或从 Blender 工程自动提取（.blend + 衣物名称 + Blender 程序）。
-要求：FBX 的 ImportedFrame 首项为 Armature（标准骨架层级），ImportedMesh 仅一个单材质网格；
+衣物来源二选一：直接指定 FBX + 1-5 张贴图（多张用 ; 分隔，按 ImportedMesh 顺序；1 张可复用），
+或从 Blender 工程自动提取（.blend + 衣物名称 + Blender 程序，支持实际使用 1-5 个材质）。
+要求：FBX 的 ImportedFrame 首项为 Armature（标准骨架层级），ImportedMesh 可为 1-5 个单材质网格
+（每个网格子网格数须为 1）；所有路径输入兼容正斜杠 /、反斜杠 \、引号与相对路径（当前目录、工具目录、工作区）。
 SB3U 目录具备 SB3Utility.dll 与 plugins/（选择 SB3UtilityScript.exe）。
 
 Blender 自动提取（blend_extract.py 调度，blender_extract_worker.py 在 Blender 内运行）：
@@ -340,39 +343,47 @@ Blender 自动提取（blend_extract.py 调度，blender_extract_worker.py 在 B
 - 扫描候选：列出带 Armature 修改器/父级骨架的网格对象（名称、顶点数、骨架、实际使用的材质）；
   结果填入可编辑的「衣物名称」QComboBox（显示名称与信息，data=对象名；手工输入时直接用文本）。
 - 定位对象：精确名 > 忽略大小写 > 唯一片段；多个匹配报错并列出候选。按 polygon.material_index 统计
-  实际使用的材质槽；只接受恰好 1 个材质，多个材质会在提取阶段报错并列出材质名与面数。
-- 贴图：优先 Principled BSDF Base Color 直连 TEX_IMAGE；否则递归材质/节点组收集 TEX_IMAGE，
+  实际使用的材质槽；支持 1-5 个材质，超过 5 个会在提取阶段报错并列出材质名与面数。
+- 多材质拆分：复制对象后在内存中按实际使用材质拆成多个单材质网格（不保存 .blend），
+  按材质面数从多到少依次命名 {对象}__mat01、{对象}__mat02…，与 Armature 一起导出到同一个 FBX；
+  SB3U ImportedEditor.Meshes 按相同顺序对应 B/1、B/2…。
+- 贴图：每个实际使用的材质各选一张基础颜色贴图；优先 Principled BSDF Base Color 直连 TEX_IMAGE；否则递归材质/节点组收集 TEX_IMAGE，
   按节点名/标签/图片名打分（base/diffuse/albedo/color/maintex 加权，toon/normal/bump/mask/rough/metal/
   spec/occlusion/height/emission/light/shadow 降权）并加尺寸分，MMD 的 mmd_base_tex 会被选中；
   若 image 原始文件存在直接 shutil.copy2 保留像素，否则 image.copy() 写 PNG。
-  莉音 模板1.blend 的 glove 实际只使用材质 yf.006，提取到 Ucupaint yf Color.png（4096x4096，copied_source）。
+  莉音 模板1.blend 的 glove 实际只使用材质 yf.006，提取到 Ucupaint yf Color.png（4096x4096，copied_source）；
+  top 实际使用外套.002、外壳.002 两个材质，拆成两个网格并各导出一张贴图。
 - FBX 导出：仅选中衣物网格与其 Armature，apply_scale_options='FBX_SCALE_NONE'、axis_forward='-Z'、
   axis_up='Y'、add_leaf_bones=True、bake_anim=False、use_mesh_modifiers=False、use_custom_props=False；
-  SB3U 导入后为 Armature（187 骨 + 57 个 _end + Armature = 245 帧）与 1 个 glove 网格，与正常同款 glove.fbx 一致。
+  SB3U 导入后为 Armature（187 骨 + 57 个 _end + Armature = 245 帧）与 N 个单材质网格（glove 为 1 个，与正常同款 glove.fbx 一致）。
 - 提取结果写入暂存目录 .work/blender/，作为后续 SB3U/UnityPy 流程的 fbx/texture 输入；report["blender_extract"]
-  保存对象、材质、贴图来源、fbx_file/texture_file 等。预览图为空时用提取贴图生成 ≤512px 的 PNG 缩略图。
+  保存对象、材质列表、textures（每材质贴图来源）、meshes（每网格对应材质/贴图）、fbx_file、texture_file（首张）等。
+  预览图为空时用第一张提取贴图生成 ≤512px 的 PNG 缩略图。
 
 流程：
 1. 复制 resource/衣服mod模板 到输出目录同级的暂存目录；复用 core.process_task 填写 manifest/CSV，
    把 .unity3d 重命名为 mod 名；删除 abdata/chara 示例 PNG，预览图转 PNG 为 abdata/chara/mod名.png。
-   在 Blender 模式下，先执行上面的提取；预览图留空时自动生成缩略图，然后用提取的 FBX/贴图继续。
+   在 Blender 模式下，先执行上面的提取；预览图留空时自动生成缩略图，然后用提取的 FBX/多张贴图继续。
+   直接指定 FBX 模式先用 SB3U 只读探测 ImportedMesh 数量与每网格子网格数；贴图数须等于网格数（或 1 张复用）。
 2. UnityPy：把根 GameObject 名称设为 mod 名（AssetBundle 内部 m_Name 保持模板值，如 list/characustom/09.unity3d）；由于 SB3U 22.3.5 无法解析模板的
    CmpClothes（OpenMonoBehaviour 返回 NotLoaded，层级变更后保存抛 InvalidCastException），把该
    MonoBehaviour 原始数据（cmpclothes.raw / cmpclothes.json）暂存到 .work 并从 bundle 中临时摘下。
 3. Python 按模板生成 SB3U 脚本（build_sb3u_script），由 sb3u/runner.ps1 → SB3Utility.ScriptMain 执行：
    OpenUnity3d → OpenVirtualAnimator(componentIndex=1) → ImportFbx → ImportedEditor.Frames[0]
-   (Armature) → MergeFrame(destParentId=0) → B/1 的 frameId 在合并前取得 → ReplaceMeshRenderer
-   (mesh=ImportedEditor.Meshes[0], frameId=B/1, normals="Replace", bones="Replace")
-   → AlignMeshWithSkinnedMeshRenderer(meshId=meshId)（对齐网格与渲染器，修正 BindPose 尺度/朝向）
-   → AddMaterialToEditor(Cabinet.Components[AIT cloth 的索引]) → SetSubMeshMaterial(meshId,0,0)
-   → ImportTexture(path=...) → AddTexture → SetMaterialTexture(id=0, index=7, editor=unityEditor0, texIndex=0)
+   (Armature) → MergeFrame(destParentId=0) → 合并前取得 B/1..B/N 的 frameId → 对每个 ImportedEditor.Meshes[i]
+   执行 ReplaceMeshRenderer(mesh=..., frameId=B/(i+1), normals="Replace", bones="Replace")
+   → 每个网格执行 AlignMeshWithSkinnedMeshRenderer(meshId=meshIdN)（对齐网格与渲染器，修正 BindPose 尺度/朝向）
+   → AddMaterialToEditor(Cabinet.Components[AIT cloth 的索引]) → 其余 N-1 份用 CopyMaterial(0) 复制并命名
+   AIT cloth_1..N → SetSubMeshMaterial(meshId=meshIdN, subMeshId=0, material=N-1)
+   → 逐张 ImportTexture → AddTexture → SetMaterialTexture(id=N-1, index=7, editor=unityEditor0, texIndex=N-1)
    → SaveUnity3d(keepBackup=False, background=False, clearMainAsset=True, pathIDsMode=-1)。
    sb3u/lib.ps1 负责把工具目录所有托管 DLL 载入当前 AppDomain、创建 ScriptMain、加载 plugins 并补注册
    SB3UtilityPlugins.dll 中未成功注册的 [Plugin] 构造函数/静态方法。
-4. UnityPy：挂回 CmpClothes 到根 GameObject，写 rendCheckVisible = [B/1 的 SkinnedMeshRenderer]，
+4. UnityPy：挂回 CmpClothes 到根 GameObject，写 rendCheckVisible = [B/1..B/N 的全部 SkinnedMeshRenderer]（按 B 顺序），
    并把 rendNormal01 清空为 []；同时把新 MB 与该 bundle 的全部 MonoScript 补进 AssetBundle 的
    m_PreloadTable，并把主 GameObject 容器条目的 preloadSize 扩到覆盖表尾。AssetBundle 内部 m_Name
-   保持模板值。渲染网格名/材质/贴图均回读校验。
+   保持模板值。回读校验要求 N 个网格/材质/贴图/Renderer 一一对应（N≤5），每网格只有 1 个子网格与 1 个独立
+   AIT cloth 复制材质，贴图名 N=1 时为 {mod名}_tex、N>1 时为 {mod名}_tex1..N；rendCheckVisible 数组与 Renderer 列表相等。
 5. 校验通过后删除 .work，打包 manifest.xml 与 abdata/** 为 {mod名}.zipmod（ZIP_STORED 仅存储，
    校验每个 ZipInfo.compress_type 必须为 0），最后把暂存目录整体移入输出目录。
    输出目录最终仅：abdata/、manifest.xml、{mod名}.zipmod；失败时不改动已有输出（本模块要求输出为空/不存在）。
@@ -388,7 +399,7 @@ Blender 自动提取（blend_extract.py 调度，blender_extract_worker.py 在 B
   "The file 'none' is corrupted!"，CmpClothes 完全不生效、换装后什么都看不到。
   修复：挂回后追加 MB 与 script_types 中全部 MonoScript 的 pathID 到 m_PreloadTable，并将容器中
   指向根 GameObject 的条目 preloadSize 扩展为覆盖到表尾；回读校验强制检查。
-- 贴图资源名必须与主 GameObject 不同（改用 {mod名}_tex）：若同名，AssetBundle m_Container 中出现
+- 贴图资源名必须与主 GameObject 不同（单材质 {mod名}_tex，多材质 {mod名}_tex1..N）：若同名，AssetBundle m_Container 中出现
   两个同名条目（Texture2D 与 GameObject），LoadAsset 可能取到贴图，造成服装不显示。
 - SB3U 保存后先卸载/重新加载 UnityPy（gc.collect），再写 rendCheckVisible 并最终保存；读回验证
   GameObject/Transform 层级、SkinnedMeshRenderer、Mesh、Material、Texture2D、CmpClothes 数量与引用。
@@ -400,4 +411,7 @@ Blender 自动提取（blend_extract.py 调度，blender_extract_worker.py 在 B
   AlignMeshWithSkinnedMeshRenderer(meshId=meshId)；实测该步后 45/45 条 BindPose 与正常版逐元素一致。
 - 正常显示的同款 mod 的 AssetBundle 内部 m_Name 仍是模板值 list/characustom/09.unity3d；mod 名由
   .unity3d 文件名、根 prefab 名、CSV 与容器主条目承担，工具据此保持模板 m_Name。
+- 多材质要点：模板 B 下已有 1..5 五个空节点，直接复用为 B/1..B/N；每个网格复制一份模板 AIT cloth
+  （主材质 AIT cloth，复制材质 AIT cloth_1..N-1）并将各自 _MainTex 指向独立导入贴图；CmpClothes.rendCheckVisible
+  写入全部 N 个 Renderer 引用。参考 [dxl]zzz_xxf_sock.zipmod 的 B/1..B/4 与 rendCheckVisible 4 项结构。
 - 测试：tests/test_clothes_mod.py（单元测试 + 本机 SB3U + 样本 FBX 端到端；缺环境自动跳过）。

@@ -1,4 +1,4 @@
-"""无额外骨骼单材质衣物 mod 生成模块测试。"""
+"""无额外骨骼多材质衣物 mod 生成模块测试（最多 5 个材质，兼容单材质）。"""
 
 from __future__ import annotations
 
@@ -78,6 +78,44 @@ class ClothesModUnitTests(unittest.TestCase):
             "unityEditor0.SaveUnity3d(keepBackup=False, backupExtension=\".unit-y3d\", background=False, clearMainAsset=True, pathIDsMode=-1)",
         ):
             self.assertIn(needle, script)
+
+    def test_build_sb3u_script_multi_materials(self) -> None:
+        script = clothes_mod.build_sb3u_script(
+            Path(r"D:\out\abdata\chara\M.unity3d"),
+            Path(r"D:\in\model.fbx"),
+            Path(r"D:\work\M_tex1.png"),
+            27,
+            texture_pngs=[Path(r"D:\work\M_tex1.png"), Path(r"D:\work\M_tex2.png")],
+        )
+        for needle in (
+            'frameId1 = animatorEditor0.GetFrameId("1")',
+            'frameId2 = animatorEditor0.GetFrameId("2")',
+            'meshId1 = animatorEditor0.ReplaceMeshRenderer(mesh=imported0.Meshes[0], frameId=frameId1, merge=True, normals="Replace", bones="Replace", targetFullMesh=False)',
+            'meshId2 = animatorEditor0.ReplaceMeshRenderer(mesh=imported0.Meshes[1], frameId=frameId2, merge=True, normals="Replace", bones="Replace", targetFullMesh=False)',
+            "mat1 = animatorEditor0.CopyMaterial(0)",
+            'animatorEditor0.SetMaterialName(id=1, name="AIT cloth_1")',
+            "animatorEditor0.SetSubMeshMaterial(meshId=meshId1, subMeshId=0, material=0)",
+            "animatorEditor0.SetSubMeshMaterial(meshId=meshId2, subMeshId=0, material=1)",
+            'image2 = ImportTexture(path="D:\\work\\M_tex2.png")',
+            "animatorEditor0.SetMaterialTexture(id=1, index=7, editor=unityEditor0, texIndex=1)",
+            "unityEditor0.SaveUnity3d(keepBackup=False",
+        ):
+            self.assertIn(needle, script)
+        self.assertEqual(script.count("AlignMeshWithSkinnedMeshRenderer(meshId=meshId"), 2)
+        self.assertIn("animatorEditor0.AddTexture(image=image2)", script)
+
+    def test_path_input_forward_slashes_and_texture_list(self) -> None:
+        readme = TOOL_DIR / "README.md"
+        raw = str(readme).replace("\\", "/")
+        self.assertEqual(clothes_mod.resolve_input_file(raw, "说明文件").resolve(), readme.resolve())
+        self.assertEqual(
+            clothes_mod.parse_texture_inputs("a.png; b.png\nc.png"),
+            ["a.png", "b.png", "c.png"],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            normalized = clothes_mod._resolve_output_dir(str(out).replace("\\", "/"))
+            self.assertEqual(normalized, out.resolve())
 
     def test_blend_mode_requires_garment_name(self) -> None:
         sb3u = clothes_mod.find_default_sb3u()
@@ -241,6 +279,108 @@ class ClothesModBlendExtractTests(unittest.TestCase):
             from PIL import Image
             with Image.open(preview) as im:
                 self.assertLessEqual(max(im.size), 512)
+
+    def test_generate_multi_material_from_blend(self) -> None:
+        blend = _sample_blend()
+        blender = blender_skin.find_default_blender()
+        sb3u = clothes_mod.find_default_sb3u()
+        self.assertTrue(blend and blender and sb3u)
+        scan = blend_extract.scan_garments(str(blend), blender)
+        top = next(
+            (c for c in scan.get("candidates", []) if c.get("name") == "top"
+             and len(c.get("materials_used") or []) == 2),
+            None,
+        )
+        if top is None:
+            self.skipTest("当前 .blend 样本缺少两材质 top 对象")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            task = clothes_mod.ClothesModTask(
+                mod_name="TestBlendTopMulti", output_dir=str(out).replace("\\", "/"), preview_image="",
+                sb3u_exe=sb3u, mod_type=240,
+                blend_file=str(blend).replace("\\", "/"), garment_name="top", blender_exe=blender,
+            )
+            result = clothes_mod.generate_clothes_mod(task)
+            self.assertTrue(result.ok, result.error)
+            rep = result.report
+            be = rep.get("blender_extract") or {}
+            self.assertEqual(be.get("material_count"), 2)
+            self.assertEqual(len(be.get("meshes") or []), 2)
+            self.assertEqual(len(be.get("textures") or []), 2)
+            self.assertEqual(rep["mesh_count"], 2)
+            self.assertEqual(rep["material_count"], 2)
+            self.assertEqual(rep["texture_count"], 2)
+            for key in ("SkinnedMeshRenderer", "Mesh", "Material", "Texture2D"):
+                self.assertEqual(rep["counts"].get(key), 2)
+            self.assertEqual([r["slot"] for r in rep["renderers"]], [1, 2])
+            self.assertEqual(rep["cmpclothes"]["rendCheckVisible"],
+                             [r["path_id"] for r in rep["renderers"]])
+            self.assertEqual(rep["cmpclothes"]["rendNormal01"], [])
+            self.assertEqual([m["name"] for m in rep["materials"]], ["AIT cloth", "AIT cloth_1"])
+            self.assertEqual([t["name"] for t in rep["textures"]],
+                             ["TestBlendTopMulti_tex1", "TestBlendTopMulti_tex2"])
+            for mesh in rep["meshes"]:
+                self.assertEqual(mesh["submeshes"], 1)
+                self.assertGreater(mesh["vertices"], 0)
+            for renderer in rep["renderers"]:
+                self.assertEqual(renderer["type"], "SkinnedMeshRenderer")
+                self.assertGreater(renderer["bones"], 0)
+            self.assertTrue(rep.get("preload_has_cmpclothes"))
+            self.assertTrue(rep.get("preload_has_scripts"))
+            keys = rep.get("container_keys", [])
+            self.assertEqual(len(keys), len(set(keys)))
+            self.assertIn("testblendtopmulti", keys)
+            self.assertIn("testblendtopmulti_tex1", keys)
+            self.assertIn("testblendtopmulti_tex2", keys)
+            self.assertTrue((out / "TestBlendTopMulti.zipmod").is_file())
+            preview = out / "abdata" / "chara" / "TestBlendTopMulti.png"
+            self.assertTrue(preview.is_file())
+            from PIL import Image
+            with Image.open(preview) as im:
+                self.assertLessEqual(max(im.size), 512)
+
+    def test_generate_direct_multi_mesh_with_two_textures(self) -> None:
+        blend = _sample_blend()
+        blender = blender_skin.find_default_blender()
+        sb3u = clothes_mod.find_default_sb3u()
+        self.assertTrue(blend and blender and sb3u)
+        scan = blend_extract.scan_garments(str(blend), blender)
+        top = next(
+            (c for c in scan.get("candidates", []) if c.get("name") == "top"
+             and len(c.get("materials_used") or []) == 2),
+            None,
+        )
+        if top is None:
+            self.skipTest("当前 .blend 样本缺少两材质 top 对象")
+        with tempfile.TemporaryDirectory() as tmp:
+            extracted = blend_extract.extract_garment_fbx_texture(
+                blender, str(blend), "top", Path(tmp) / "extract"
+            )
+            self.assertEqual(len(extracted.get("textures") or []), 2)
+            out = Path(tmp) / "direct_out"
+            task = clothes_mod.ClothesModTask(
+                mod_name="TestDirectTopMulti",
+                output_dir=str(out).replace("\\", "/"),
+                preview_image=str(extracted["textures"][0]["texture_file"]).replace("\\", "/"),
+                fbx_file=str(extracted["fbx_file"]).replace("\\", "/"),
+                texture_files=[
+                    str(item["texture_file"]).replace("\\", "/")
+                    for item in extracted["textures"]
+                ],
+                sb3u_exe=sb3u,
+                mod_type=240,
+            )
+            result = clothes_mod.generate_clothes_mod(task)
+            self.assertTrue(result.ok, result.error)
+            rep = result.report
+            self.assertEqual(rep["mesh_count"], 2)
+            self.assertEqual(rep["material_count"], 2)
+            self.assertEqual(rep["texture_count"], 2)
+            self.assertEqual(rep["cmpclothes"]["rendCheckVisible"],
+                             [r["path_id"] for r in rep["renderers"]])
+            self.assertEqual([t["name"] for t in rep["textures"]],
+                             ["TestDirectTopMulti_tex1", "TestDirectTopMulti_tex2"])
+            self.assertTrue((out / "TestDirectTopMulti.zipmod").is_file())
 
 
 if __name__ == "__main__":
